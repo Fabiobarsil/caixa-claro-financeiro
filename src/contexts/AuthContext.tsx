@@ -1,3 +1,17 @@
+// CaixaCertus — autenticação no banco novo (branch reconstrucao-nucleo).
+//
+// O banco novo (caixacertus-novo) NÃO tem `profiles` nem `user_roles`:
+// login/cadastro são só o Supabase Auth do projeto novo, e a conta do
+// negócio é resolvida por `accounts.owner_id` (useContaFinanceira).
+// No MVP cada usuário é dono da própria conta: role 'admin' e
+// isAdmin=true para quem está logado (libera excluir/cancelar nas
+// telas adaptadas e a rota de Configurações). Papéis de equipe e
+// admin do sistema voltam com desenho próprio — ver README-ENTRADA.md.
+//
+// Interface preservada (user/isAuthenticated/isAdmin/isSystemAdmin/
+// isLoading/isAuthReady/accountId/login/logout/resetPassword/
+// updatePassword/refreshUser) + `register` novo para cadastro.
+
 import { createContext, useContext, useState, useCallback, useEffect, ReactNode, useRef } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { User as SupabaseUser } from '@supabase/supabase-js';
@@ -6,6 +20,10 @@ import { useQueryClient } from '@tanstack/react-query';
 // Supabase is always configured when using the official client from integrations
 export const isSupabaseConfigured = true;
 export const supabaseConnectionError: string | null = null;
+
+// `accounts` ainda não está em integrations/supabase/types.ts (banco
+// antigo). Regerar os tipos do projeto novo e remover este cast.
+const db = supabase as any;
 
 type AppRole = 'admin' | 'operador';
 
@@ -29,6 +47,7 @@ interface AuthContextType {
   isAuthReady: boolean;
   accountId: string | null;
   login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  register: (name: string, email: string, password: string) => Promise<{ success: boolean; error?: string; needsEmailConfirmation?: boolean }>;
   logout: () => Promise<void>;
   resetPassword: (email: string) => Promise<{ success: boolean; error?: string }>;
   updatePassword: (newPassword: string) => Promise<{ success: boolean; error?: string }>;
@@ -44,36 +63,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const initializingRef = useRef(false);
   const queryClient = useQueryClient();
 
-  const fetchUserData = useCallback(async (supabaseUser: SupabaseUser): Promise<User | null> => {
+  const fetchUserData = useCallback(async (supabaseUser: SupabaseUser): Promise<User> => {
+    // Sem profiles: nome vem dos metadados do cadastro (ou do e-mail) e
+    // a conta, se já existir, de accounts.owner_id. Falha nessa busca
+    // NÃO desloga ninguém: accountId fica null e o gate de rota manda
+    // para o primeiro acesso (useContaFinanceira confirma de verdade).
+    let accountId: string | null = null;
+    let businessName: string | null = null;
     try {
-      // Fetch profile including account_id and is_system_admin
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('name, email, account_id, is_system_admin, avatar_url, phone')
-        .eq('user_id', supabaseUser.id)
+      const { data: conta } = await db
+        .from('accounts')
+        .select('id, business_name')
+        .eq('owner_id', supabaseUser.id)
+        .order('created_at', { ascending: true })
+        .limit(1)
         .maybeSingle();
-
-      // Fetch role
-      const { data: roleData } = await supabase
-        .from('user_roles')
-        .select('role')
-        .eq('user_id', supabaseUser.id)
-        .maybeSingle();
-
-      return {
-        id: supabaseUser.id,
-        email: profile?.email || supabaseUser.email || '',
-        name: profile?.name || 'Usuário',
-        role: (roleData?.role as AppRole) || 'operador',
-        accountId: profile?.account_id || null,
-        isSystemAdmin: profile?.is_system_admin || false,
-        avatarUrl: profile?.avatar_url || null,
-        phone: profile?.phone || null,
-      };
+      accountId = conta?.id ?? null;
+      businessName = conta?.business_name ?? null;
     } catch (error) {
-      console.error('Error fetching user data:', error);
-      return null;
+      console.error('Error fetching account:', error);
     }
+
+    const metadataName =
+      (supabaseUser.user_metadata?.name as string | undefined) ||
+      (supabaseUser.user_metadata?.full_name as string | undefined);
+
+    return {
+      id: supabaseUser.id,
+      email: supabaseUser.email || '',
+      name: metadataName || businessName || 'Usuário',
+      // MVP: dono da própria conta. Equipe/papéis = desenho futuro.
+      role: 'admin',
+      accountId,
+      // TODO(admin-sistema): sem profiles.is_system_admin no banco novo;
+      // /assinaturas fica fora do caminho até existir papel de sistema.
+      isSystemAdmin: false,
+      avatarUrl: (supabaseUser.user_metadata?.avatar_url as string | undefined) || null,
+      phone: supabaseUser.phone || null,
+    };
   }, []);
 
   useEffect(() => {
@@ -112,20 +139,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const userData = await withTimeout(fetchUserData(supabaseUser), 10000, 'fetchUserData');
         console.debug('[Auth]', 'fetchUserData ok', { source, hasUserData: Boolean(userData) });
         if (!mounted) return;
-
-        if (!userData) {
-          // If profile/role fetch fails (RLS/403/network), never block the app in loading.
-          setUser(null);
-          queryClient.clear();
-          return;
-        }
-
         console.debug('[Auth]', 'accountId resolved:', userData.accountId);
         setUser(userData);
       } catch (error) {
         console.debug('[Auth]', 'fetchUserData error', { source, error });
         if (!mounted) return;
-        setUser(null);
+        // Sessão válida nunca vira "deslogado" por falha de leitura da
+        // conta: entra com accountId null e o gate resolve o destino.
+        setUser({
+          id: supabaseUser.id,
+          email: supabaseUser.email || '',
+          name: 'Usuário',
+          role: 'admin',
+          accountId: null,
+          isSystemAdmin: false,
+          avatarUrl: null,
+          phone: null,
+        });
       }
     };
 
@@ -135,7 +165,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       async (event, session) => {
         console.debug('[Auth]', `Auth state change: ${event}`, { hasSession: !!session });
-        
+
         if (!mounted) return;
 
         try {
@@ -148,10 +178,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             }
             // Always finalize on INITIAL_SESSION regardless of outcome
             finalizeAuthState('INITIAL_SESSION');
-          } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+          } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
             if (session?.user) {
               // Use setTimeout to avoid Supabase deadlock on token refresh
-              // (profile fetch uses the same client that's emitting the event)
+              // (account fetch uses the same client that's emitting the event)
               setTimeout(async () => {
                 if (!mounted) return;
                 await safeFetchAndSetUser(session.user, `event:${event}`);
@@ -206,6 +236,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // Cadastro novo: só Supabase Auth. A conta do negócio nasce depois,
+  // no primeiro acesso (criarConta), com saldo inicial conferido.
+  // TODO(cadastro): a tela de Login atual não tem formulário de
+  // cadastro; ligar este register nela (ou em rota /cadastro) e
+  // decidir confirmação de e-mail no painel do projeto novo.
+  const register = useCallback(async (
+    name: string,
+    email: string,
+    password: string
+  ): Promise<{ success: boolean; error?: string; needsEmailConfirmation?: boolean }> => {
+    try {
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          data: { name },
+          emailRedirectTo: `${window.location.origin}/`,
+        },
+      });
+
+      if (error) {
+        return { success: false, error: error.message };
+      }
+
+      // Sem sessão = projeto exige confirmar o e-mail antes de entrar.
+      return { success: true, needsEmailConfirmation: !data.session };
+    } catch (error) {
+      return { success: false, error: 'Erro ao criar cadastro' };
+    }
+  }, []);
+
   const logout = useCallback(async () => {
     queryClient.clear();
     await supabase.auth.signOut();
@@ -248,7 +309,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { data: { session } } = await supabase.auth.getSession();
     if (session?.user) {
       const userData = await fetchUserData(session.user);
-      if (userData) setUser(userData);
+      setUser(userData);
     }
   }, [fetchUserData]);
 
@@ -261,6 +322,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     isAuthReady,
     accountId: user?.accountId || null,
     login,
+    register,
     logout,
     resetPassword,
     updatePassword,
