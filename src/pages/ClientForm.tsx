@@ -1,10 +1,23 @@
-import { useState, useEffect } from 'react';
+// CaixaCertus — ClientForm.tsx adaptado à camada de dados nova
+// (banco caixacertus-novo + motor único). Destino na branch
+// `reconstrucao-nucleo`: src/pages/ClientForm.tsx (substitui o atual).
+// Mudanças vs. original: useClients/supabase direto ->
+// useContaFinanceira (leitura) + criarCliente/atualizarCliente
+// (escrita); telefone grava em `whatsapp`; campo e-mail removido
+// (banco novo não tem a coluna); aniversário (birthday) no form;
+// excluir vira inativar (status='inativo', histórico preservado).
+// Layout, textos e navegação preservados.
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import AppLayout from '@/components/AppLayout';
-import { useClients } from '@/hooks/useClients';
+import {
+  useContaFinanceira,
+  CONTA_FINANCEIRA_KEY,
+} from '@/lib/financeiro/useContaFinanceira';
+import { criarCliente, atualizarCliente } from '@/lib/financeiro/mutacoes';
 import { useAuth } from '@/contexts/AuthContext';
 import { capitalizeWords, formatPhone } from '@/lib/inputFormatters';
-import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -22,57 +35,59 @@ import {
 } from '@/components/ui/alert-dialog';
 import { ArrowLeft, Trash2, Plus } from 'lucide-react';
 import { toast } from 'sonner';
+// TODO: ClientTransactionsList ainda lê do banco antigo (useLancamentos,
+// supabase direto, formatCurrency). Adaptar para lancamentosConsolidados
+// de useContaFinanceira + quitar/estornar de mutacoes.ts antes de ligar
+// esta tela na branch — senão a seção "Lançamentos" mostra dado velho.
 import ClientTransactionsList from '@/components/client/ClientTransactionsList';
 
 export default function ClientForm() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const editId = searchParams.get('id');
-  
-  const { clients, createClient, isCreating } = useClients();
-  const { isAdmin, user } = useAuth();
-  
+
+  // Leitura pela fonte única; escrita pelas mutações. Depois de gravar,
+  // invalidar a query da conta para todas as telas relerem do motor.
+  const { clientesComStats, raw, isLoading: isLoadingConta } = useContaFinanceira();
+  // TODO: isAdmin vem do AuthContext atual (profiles/assinatura). O banco
+  // novo só tem accounts — rever quem pode inativar cliente no desenho de
+  // auth/equipe (fora do MVP, ver MAPA-ADAPTACAO.md).
+  const { isAdmin } = useAuth();
+
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
-  const [email, setEmail] = useState('');
+  const [birthday, setBirthday] = useState('');
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isLoading, setIsLoading] = useState(!!editId);
 
-  // Load editing client data
+  // Load editing client data (da fonte única, sem query solta no supabase)
+  const populatedForRef = useRef<string | null>(null);
   useEffect(() => {
-    if (editId) {
-      loadClient();
-    }
-  }, [editId]);
-
-  const loadClient = async () => {
-    try {
-      const { data, error } = await supabase
-        .from('clients')
-        .select('*')
-        .eq('id', editId)
-        .single();
-
-      if (error) throw error;
-      if (data) {
-        setName(data.name);
-        setPhone(data.phone || '');
-        setEmail(data.email || '');
-        setNotes(data.notes || '');
-      }
-    } catch (error) {
-      console.error('Error loading client:', error);
+    if (!editId || isLoadingConta) return;
+    if (populatedForRef.current === editId) return;
+    const client = clientesComStats.find((c) => c.id === editId);
+    if (!client) {
       toast.error('Erro ao carregar cliente');
       navigate('/clientes');
-    } finally {
-      setIsLoading(false);
+      return;
     }
-  };
+    populatedForRef.current = editId;
+    setName(client.name);
+    // Banco novo guarda em `whatsapp`; o hook também expõe `phone` (compat).
+    setPhone(client.whatsapp ? formatPhone(client.whatsapp) : '');
+    setBirthday(client.birthday ?? '');
+    setNotes(client.notes ?? '');
+  }, [editId, isLoadingConta, clientesComStats, navigate]);
+
+  const isLoading = !!editId && isLoadingConta;
 
   const handleBack = () => {
     navigate('/clientes');
   };
+
+  const invalidateConta = () =>
+    queryClient.invalidateQueries({ queryKey: [CONTA_FINANCEIRA_KEY] });
 
   const handleSubmit = async () => {
     if (!name.trim()) {
@@ -83,25 +98,30 @@ export default function ClientForm() {
     setIsSubmitting(true);
     try {
       if (editId) {
-        const { error } = await supabase
-          .from('clients')
-          .update({
-            name: name.trim(),
-            phone: phone.trim() || null,
-            email: email.trim() || null,
-            notes: notes.trim() || null,
-          })
-          .eq('id', editId);
-
-        if (error) throw error;
+        await atualizarCliente(editId, {
+          name: name.trim(),
+          whatsapp: phone.trim() || null,
+          birthday: birthday || null,
+          notes: notes.trim() || null,
+        });
         toast.success('Cliente atualizado!');
       } else {
-        await createClient({
+        const accountId = raw.conta?.id;
+        if (!accountId) {
+          // TODO: primeiro acesso (criarConta) ainda não tem tela; sem
+          // conta no banco novo não há onde gravar o cliente.
+          toast.error('Configure sua conta antes de cadastrar clientes');
+          return;
+        }
+        await criarCliente(accountId, {
           name: name.trim(),
-          phone: phone.trim() || undefined,
-          email: email.trim() || undefined,
+          whatsapp: phone.trim() || undefined,
+          birthday: birthday || undefined,
+          notes: notes.trim() || undefined,
         });
+        toast.success('Cliente cadastrado!');
       }
+      await invalidateConta();
       navigate('/clientes');
     } catch (error: any) {
       console.error('Error saving client:', error);
@@ -111,22 +131,22 @@ export default function ClientForm() {
     }
   };
 
+  // Excluir virou inativar: a camada nova não apaga cliente (histórico
+  // financeiro não some). Cliente inativo continua nos totais/relatórios.
+  // TODO: decidir se a lista de clientes esconde inativos ou mostra com
+  // selo "inativo" — hoje clientesComStats traz todos.
   const handleDelete = async () => {
     if (!editId) return;
-    
+
     setIsSubmitting(true);
     try {
-      const { error } = await supabase
-        .from('clients')
-        .delete()
-        .eq('id', editId);
-
-      if (error) throw error;
-      toast.success('Cliente excluído!');
+      await atualizarCliente(editId, { status: 'inativo' });
+      await invalidateConta();
+      toast.success('Cliente inativado!');
       navigate('/clientes');
     } catch (error: any) {
-      console.error('Error deleting client:', error);
-      toast.error(error.message || 'Erro ao excluir cliente');
+      console.error('Error inactivating client:', error);
+      toast.error(error.message || 'Erro ao inativar cliente');
     } finally {
       setIsSubmitting(false);
     }
@@ -172,7 +192,7 @@ export default function ClientForm() {
                 {isEditing ? 'Editar Cliente' : 'Novo Cliente'}
               </h1>
               <p className="text-sm text-muted-foreground mt-1">
-                {isEditing 
+                {isEditing
                   ? 'Atualize os dados do cliente.'
                   : 'Cadastre um cliente para organizar seus recebimentos.'}
               </p>
@@ -192,7 +212,7 @@ export default function ClientForm() {
                 />
               </div>
 
-              {/* Phone */}
+              {/* Phone (grava em clients.whatsapp no banco novo) */}
               <div className="space-y-1.5">
                 <Label htmlFor="phone" className="text-sm">Telefone / WhatsApp</Label>
                 <Input
@@ -205,16 +225,16 @@ export default function ClientForm() {
                 />
               </div>
 
-              {/* Email */}
+              {/* Aniversário (clients.birthday — campanha/aniversário).
+                  E-mail saiu: o banco novo não tem coluna email. */}
               <div className="space-y-1.5">
-                <Label htmlFor="email" className="text-sm">E-mail</Label>
+                <Label htmlFor="birthday" className="text-sm">Aniversário</Label>
                 <Input
-                  id="email"
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="email@exemplo.com"
-                  className="h-11 max-w-md"
+                  id="birthday"
+                  type="date"
+                  value={birthday}
+                  onChange={(e) => setBirthday(e.target.value)}
+                  className="h-11 max-w-[240px]"
                 />
               </div>
 
@@ -253,15 +273,16 @@ export default function ClientForm() {
                     </AlertDialogTrigger>
                     <AlertDialogContent>
                       <AlertDialogHeader>
-                        <AlertDialogTitle>Excluir cliente?</AlertDialogTitle>
+                        <AlertDialogTitle>Inativar cliente?</AlertDialogTitle>
                         <AlertDialogDescription>
-                          Esta ação não pode ser desfeita. O cliente "{name}" será removido permanentemente.
+                          O cliente "{name}" será inativado. O histórico de lançamentos e
+                          pagamentos é mantido.
                         </AlertDialogDescription>
                       </AlertDialogHeader>
                       <AlertDialogFooter>
                         <AlertDialogCancel>Cancelar</AlertDialogCancel>
                         <AlertDialogAction onClick={handleDelete} className="bg-destructive hover:bg-destructive/90">
-                          Excluir
+                          Inativar
                         </AlertDialogAction>
                       </AlertDialogFooter>
                     </AlertDialogContent>
@@ -274,14 +295,14 @@ export default function ClientForm() {
                 <Button
                   variant="ghost"
                   onClick={handleBack}
-                  disabled={isSubmitting || isCreating}
+                  disabled={isSubmitting}
                 >
                   Cancelar
                 </Button>
                 <Button
                   onClick={handleSubmit}
-                  disabled={!isValid || isSubmitting || isCreating}
-                  loading={isSubmitting || isCreating}
+                  disabled={!isValid || isSubmitting}
+                  loading={isSubmitting}
                   loadingText="Salvando..."
                 >
                   Salvar
