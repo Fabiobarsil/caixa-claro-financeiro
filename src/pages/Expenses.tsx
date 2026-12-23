@@ -1,15 +1,49 @@
+// CaixaCertus — Despesas adaptada à camada de dados nova (banco novo).
+// Leitura: useContaFinanceira — despesas são lançamentos kind='despesa'
+// (lancamentosConsolidados) e a lista do mês mostra as parcelas que
+// vencem no mês (parcelasPagar), uma linha por parcela: despesa à vista
+// continua uma linha só, como na tela original.
+// Escrita: criarLancamentoParcelado (à vista ou parcelada, parcelas do
+// motor), registrarPagamento({ kind: 'pagamento' }) para pagar e
+// estornarPagamento para desfazer. Status é DERIVADO dos pagamentos —
+// não existe mais toggleStatus nem status digitado na mão.
+// Totais: "Já Pago" = relatorio.caixa.paidCents (caixa do mês) e
+// "A Pagar" = relatorio.aberto.payable.totalCents (aberto acumulado,
+// vencido de mês anterior nunca some). "Total" = despesas lançadas no
+// mês (competência). São visões diferentes de propósito — ver legenda
+// embaixo do cartão. Layout e textos preservados da tela original.
+//
+// ESCOLHA categoria/type (banco novo não tem essas colunas em entries):
+// - category vai em entries.description ("Categoria — observações"),
+//   porque é o rótulo que a Raquel reconhece na lista e no ícone.
+// - type (fixa/variável) SAIU do formulário e da lista: "fixa" antiga
+//   não gerava recorrência nenhuma, era só um rótulo.
+// TODO(schema): se categoria/tipo voltarem a importar (relatório por
+// categoria, despesa fixa recorrente de verdade), criar colunas
+// category/type em entries e migrar o prefixo da description.
 import { useState, useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import AppLayout from '@/components/AppLayout';
-import { useExpenses, Expense, CreateExpenseData } from '@/hooks/useExpenses';
 import { useAuth } from '@/contexts/AuthContext';
-import { formatCurrency, formatShortDate } from '@/lib/formatters';
+import {
+  useContaFinanceira,
+  CONTA_FINANCEIRA_KEY,
+} from '@/lib/financeiro/useContaFinanceira';
+import {
+  cancelarLancamento,
+  criarLancamentoParcelado,
+  estornarPagamento,
+  registrarPagamento,
+} from '@/lib/financeiro/mutacoes';
+import { formatBRL, splitInstallments, toCents } from '@/lib/financeiro/financeiro';
+import { formatShortDate } from '@/lib/formatters';
 import MonthSelector, { type MonthPeriod } from '@/components/dashboard/TimeWindowSelector';
-import { 
-  Home, 
-  Megaphone, 
-  Package, 
-  Car, 
+import {
+  Home,
+  Megaphone,
+  Package,
+  Car,
   MoreHorizontal,
   Plus,
   Loader2,
@@ -39,6 +73,12 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { toast } from 'sonner';
 
+// ── Tipos derivados do hook único (sem inventar interface paralela) ──
+
+type ContaFinanceira = ReturnType<typeof useContaFinanceira>;
+type DespesaConsolidada = ContaFinanceira['lancamentosConsolidados'][number];
+type ParcelaPagar = ContaFinanceira['parcelasPagar'][number];
+
 // ── Helpers ──────────────────────────────────────────────
 
 const categoryIcons: Record<string, typeof Home> = {
@@ -57,19 +97,20 @@ function getCategoryIcon(category: string): typeof Home {
   return MoreHorizontal;
 }
 
-type ExpenseDisplayStatus = 'pago' | 'a_vencer' | 'atrasado';
-
-function getDisplayStatus(expense: Expense): ExpenseDisplayStatus {
-  if (expense.status === 'pago') return 'pago';
-  const today = new Date().toISOString().split('T')[0];
-  return expense.date < today ? 'atrasado' : 'a_vencer';
+// description guarda "Categoria — observações" (ver escolha no topo).
+function categoriaDe(description: string | null): string {
+  return (description ?? '').split(' — ')[0].trim() || 'Despesa';
 }
 
-function getDaysUntil(dateStr: string): number {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+function observacoesDe(description: string | null): string {
+  const partes = (description ?? '').split(' — ');
+  return partes.slice(1).join(' — ').trim();
+}
+
+function getDaysUntil(dateStr: string, today: string): number {
   const target = new Date(dateStr + 'T00:00:00');
-  return Math.ceil((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+  const base = new Date(today + 'T00:00:00');
+  return Math.ceil((target.getTime() - base.getTime()) / (1000 * 60 * 60 * 24));
 }
 
 // ── Filter type ──────────────────────────────────────────
@@ -79,37 +120,38 @@ type FilterTab = 'todas' | 'a_pagar' | 'pagas';
 // ── Form types ───────────────────────────────────────────
 
 interface ExpenseFormData {
-  type: 'fixa' | 'variavel';
   category: string;
   value: string;
   date: string;
+  // 'pago' = já paguei (quita o total ao salvar); 'pendente' = ainda
+  // vou pagar (fica em aberto nas parcelas). Não é status gravado:
+  // vira pagamento registrado ou ausência dele.
   status: 'pago' | 'pendente';
+  installments: string;
   notes: string;
 }
 
 const initialFormData: ExpenseFormData = {
-  type: 'variavel',
   category: '',
   value: '',
   date: new Date().toISOString().split('T')[0],
   status: 'pago',
+  installments: '1',
   notes: '',
 };
 
-// ── Status Badge Component ───────────────────────────────
+// ── Status Badge Component (status derivado da parcela) ──
 
-function ExpenseStatusBadge({ expense }: { expense: Expense }) {
-  const ds = getDisplayStatus(expense);
-  
-  if (ds === 'pago') {
+function ExpenseStatusBadge({ parcela, today }: { parcela: ParcelaPagar; today: string }) {
+  if (parcela.status === 'paga') {
     return (
       <Badge className="bg-success/15 text-success border-success/25 hover:bg-success/15 text-[11px] px-2 py-0.5">
         Pago
       </Badge>
     );
   }
-  
-  if (ds === 'atrasado') {
+
+  if (parcela.overdue) {
     return (
       <Badge className="bg-destructive/15 text-destructive border-destructive/25 hover:bg-destructive/15 text-[11px] px-2 py-0.5">
         Atrasado
@@ -117,7 +159,15 @@ function ExpenseStatusBadge({ expense }: { expense: Expense }) {
     );
   }
 
-  const days = getDaysUntil(expense.date);
+  if (parcela.status === 'parcial') {
+    return (
+      <Badge className="bg-warning/15 text-warning border-warning/25 hover:bg-warning/15 text-[11px] px-2 py-0.5">
+        Parcial
+      </Badge>
+    );
+  }
+
+  const days = getDaysUntil(parcela.schedule.dueDate, today);
   const label = days === 0 ? 'Vence hoje' : days === 1 ? 'Vence amanhã' : `Vence em ${days}d`;
 
   return (
@@ -131,6 +181,7 @@ function ExpenseStatusBadge({ expense }: { expense: Expense }) {
 
 export default function Expenses() {
   const { user } = useAuth();
+  const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const now = new Date();
@@ -144,107 +195,298 @@ export default function Expenses() {
     setSearchParams({ y: String(mp.year), m: String(mp.month) });
   };
 
-  const { 
-    expenses, totalExpenses, totalPaid, totalPending, 
-    isLoading, createExpense, updateExpense, toggleStatus, deleteExpense 
-  } = useExpenses(monthPeriod);
-  
+  const month = `${monthPeriod.year}-${String(monthPeriod.month + 1).padStart(2, '0')}`;
+  const {
+    lancamentosConsolidados,
+    parcelasPagar,
+    relatorio,
+    raw,
+    today,
+    monthStart,
+    monthEnd,
+    precisaCriarConta,
+    isLoading,
+    error,
+    refetch,
+  } = useContaFinanceira(month);
+
+  const accountId = raw.conta?.id ?? null;
+
   const [activeTab, setActiveTab] = useState<FilterTab>('todas');
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
-  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
-  const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
-  const [selectedExpense, setSelectedExpense] = useState<Expense | null>(null);
+  const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
+  const [isCancelDialogOpen, setIsCancelDialogOpen] = useState(false);
+  const [selectedExpense, setSelectedExpense] = useState<DespesaConsolidada | null>(null);
   const [formData, setFormData] = useState<ExpenseFormData>(initialFormData);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  // TODO(auth): isAdmin vem do AuthContext atual (profiles/user_roles do
+  // banco antigo) e só controla quem pode cancelar despesa. O banco novo
+  // não tem papel admin/assinatura (fora do MVP, ver MAPA-ADAPTACAO):
+  // revisar este gate quando auth/assinatura forem desenhados — hoje a
+  // dona pode estar como 'operador' e ficar sem o botão.
   const isAdmin = user?.role === 'admin';
 
-  // ── Filtered list ──
-  const filteredExpenses = useMemo(() => {
-    if (activeTab === 'todas') return expenses;
-    if (activeTab === 'pagas') return expenses.filter(e => e.status === 'pago');
-    // a_pagar = pendentes (atrasadas + a vencer)
-    return expenses.filter(e => e.status === 'pendente');
-  }, [expenses, activeTab]);
+  const invalidateConta = () =>
+    queryClient.invalidateQueries({ queryKey: [CONTA_FINANCEIRA_KEY] });
+
+  // ── Despesas (consolidado) e parcelas do mês ──
+  const despesas = useMemo(
+    () => lancamentosConsolidados.filter((l) => l.kind === 'despesa'),
+    [lancamentosConsolidados]
+  );
+
+  // Total do cartão: despesas lançadas no mês (competência).
+  const totalExpensesCents = useMemo(
+    () =>
+      despesas
+        .filter((d) => d.data_venda >= monthStart && d.data_venda <= monthEnd)
+        .reduce((sum, d) => sum + d.total_original_cents, 0),
+    [despesas, monthStart, monthEnd]
+  );
+  // Já Pago: caixa do mês. A Pagar: aberto acumulado (com vencidos).
+  // TODO(relatorio): paidCents/payable somam despesa E compra
+  // (kind != 'venda'); se compras entrarem na tela de lançamentos, estes
+  // cartões passam a incluir compra junto — separar no hook se precisar
+  // de total só de despesa.
+  const totalPaidCents = relatorio.caixa.paidCents;
+  const totalPendingCents = relatorio.aberto.payable.totalCents;
+
+  // Uma linha por parcela que vence no mês selecionado.
+  const parcelasDoMes = useMemo(
+    () =>
+      parcelasPagar
+        .filter(
+          (p) =>
+            p.entry?.kind === 'despesa' &&
+            p.schedule.dueDate >= monthStart &&
+            p.schedule.dueDate <= monthEnd
+        )
+        .sort((a, b) => a.schedule.dueDate.localeCompare(b.schedule.dueDate)),
+    [parcelasPagar, monthStart, monthEnd]
+  );
+
+  const filteredParcelas = useMemo(() => {
+    if (activeTab === 'todas') return parcelasDoMes;
+    if (activeTab === 'pagas') return parcelasDoMes.filter((p) => p.status === 'paga');
+    // a_pagar = em aberto (atrasadas + a vencer + parciais)
+    return parcelasDoMes.filter((p) => p.openCents > 0);
+  }, [parcelasDoMes, activeTab]);
+
+  // Mantém o detalhe aberto sincronizado depois de pagar/estornar.
+  const selectedAtual = selectedExpense
+    ? despesas.find((d) => d.id_master === selectedExpense.id_master) ?? selectedExpense
+    : null;
+
+  // ── Pagamento / estorno ──
+
+  // Pagamentos ativos (kind='pagamento', ainda não estornados) que
+  // alocaram valor nas parcelas informadas.
+  const pagamentosAtivosDe = (scheduleIds: string[]): string[] => {
+    const jaEstornados = new Set(
+      raw.pagamentos
+        .filter((payment) => payment.kind === 'estorno')
+        .map((payment) => payment.reverses_payment_id)
+    );
+    return [
+      ...new Set(
+        raw.alocacoes
+          .filter(
+            (allocation) =>
+              scheduleIds.includes(allocation.schedule_id) &&
+              Number(allocation.amount_cents) > 0
+          )
+          .map((allocation) => allocation.payment_id)
+      ),
+    ].filter((paymentId) => {
+      const payment = raw.pagamentos.find((p) => p.id === paymentId);
+      return payment?.kind === 'pagamento' && !jaEstornados.has(paymentId);
+    });
+  };
+
+  // Desfazer = estorno (linha negativa espelhando o pagamento; nada é
+  // apagado). Atenção: pagamento que quitou várias parcelas de uma vez
+  // estorna o lote inteiro — é o comportamento do motor.
+  const estornarPagamentos = async (paymentIds: string[], busy: string) => {
+    if (!accountId) {
+      toast.error('Crie sua conta antes de desfazer o pagamento');
+      return;
+    }
+    if (paymentIds.length === 0) {
+      toast.error('Nenhum pagamento ativo encontrado para desfazer');
+      return;
+    }
+    setBusyKey(busy);
+    try {
+      for (const paymentId of paymentIds) {
+        await estornarPagamento(accountId, paymentId, today);
+      }
+      await invalidateConta();
+      toast.success('Pagamento desfeito. A despesa voltou a ficar em aberto.');
+    } catch (err: any) {
+      console.error('Erro ao estornar pagamento:', err);
+      toast.error('Erro ao desfazer pagamento: ' + err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  // Pagar uma parcela pelo saldo aberto dela. registrarPagamento aloca
+  // nas parcelas abertas mais antigas primeiro, então só pagamos a
+  // parcela mais antiga em aberto da despesa — pagar uma posterior com
+  // anterior aberta alocaria na anterior e a linha clicada não mudaria.
+  const pagarParcela = async (parcela: ParcelaPagar) => {
+    if (!accountId || !parcela.entry) {
+      toast.error('Crie sua conta antes de pagar');
+      return;
+    }
+    const maisAntigaAberta = parcelasPagar
+      .filter((p) => p.schedule.saleId === parcela.schedule.saleId && p.openCents > 0)
+      .sort((a, b) => a.schedule.dueDate.localeCompare(b.schedule.dueDate))[0];
+    if (maisAntigaAberta && maisAntigaAberta.schedule.id !== parcela.schedule.id) {
+      toast.error(
+        `Pague primeiro a parcela anterior, que vence em ${formatShortDate(
+          new Date(maisAntigaAberta.schedule.dueDate + 'T00:00:00')
+        )}`
+      );
+      return;
+    }
+    setBusyKey(parcela.schedule.id);
+    try {
+      await registrarPagamento(accountId, {
+        kind: 'pagamento',
+        entryIds: [parcela.schedule.saleId],
+        amountCents: parcela.openCents,
+        date: today,
+      });
+      await invalidateConta();
+      toast.success('Despesa marcada como paga');
+    } catch (err: any) {
+      console.error('Erro ao pagar despesa:', err);
+      toast.error('Erro ao pagar despesa: ' + err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  // Botão redondo da linha: em aberto paga a parcela; paga desfaz
+  // (estorno). Sem toggleStatus — o estado muda porque o dinheiro muda.
+  const handleToggleParcela = (e: React.MouseEvent, parcela: ParcelaPagar) => {
+    e.stopPropagation();
+    if (busyKey) return;
+    if (parcela.openCents > 0) {
+      void pagarParcela(parcela);
+    } else {
+      void estornarPagamentos(pagamentosAtivosDe([parcela.schedule.id]), parcela.schedule.id);
+    }
+  };
 
   // ── Handlers ──
   const handleOpenCreateModal = () => {
     if (!user) { toast.error('Faça login novamente'); return; }
-    setFormData(initialFormData);
+    if (!accountId) { toast.error('Conclua o primeiro acesso para registrar despesas'); return; }
+    setFormData({ ...initialFormData, date: today });
     setIsCreateModalOpen(true);
   };
 
-  const handleOpenEditModal = (expense: Expense) => {
+  const handleOpenDetailModal = (parcela: ParcelaPagar) => {
     if (!user) { toast.error('Faça login novamente'); return; }
-    setSelectedExpense(expense);
-    setFormData({
-      type: expense.type,
-      category: expense.category,
-      value: expense.value.toString(),
-      date: expense.date,
-      status: expense.status,
-      notes: expense.notes || '',
-    });
-    setIsEditModalOpen(true);
+    const despesa = despesas.find((d) => d.id_master === parcela.schedule.saleId);
+    if (!despesa) return;
+    setSelectedExpense(despesa);
+    setIsDetailModalOpen(true);
   };
 
   const handleCloseModals = () => {
     setIsCreateModalOpen(false);
-    setIsEditModalOpen(false);
+    setIsDetailModalOpen(false);
     setSelectedExpense(null);
     setFormData(initialFormData);
   };
 
-  const handleToggleStatus = (e: React.MouseEvent, expense: Expense) => {
-    e.stopPropagation();
-    toggleStatus.mutate({ id: expense.id, currentStatus: expense.status });
-  };
-
-  const parseFormValue = (): number | null => {
-    const value = parseFloat(formData.value.replace(',', '.'));
-    if (isNaN(value) || value <= 0) { toast.error('Valor inválido'); return null; }
-    return value;
-  };
-
   const handleCreate = async () => {
-    if (!formData.type || !formData.category || !formData.value) {
+    if (!accountId) {
+      toast.error('Conclua o primeiro acesso para registrar despesas');
+      return;
+    }
+    if (!formData.category.trim() || !formData.value) {
       toast.error('Preencha todos os campos obrigatórios'); return;
     }
-    const value = parseFormValue();
-    if (!value) return;
+    let totalCents: number;
     try {
-      await createExpense.mutateAsync({
-        type: formData.type, category: formData.category,
-        value, date: formData.date, status: formData.status,
-        notes: formData.notes || undefined,
-      });
-      handleCloseModals();
-    } catch {}
-  };
-
-  const handleUpdate = async () => {
-    if (!selectedExpense) return;
-    if (!formData.type || !formData.category || !formData.value) {
-      toast.error('Preencha todos os campos obrigatórios'); return;
+      totalCents = toCents(formData.value);
+    } catch {
+      toast.error('Valor inválido'); return;
     }
-    const value = parseFormValue();
-    if (!value) return;
+    if (totalCents <= 0) { toast.error('Valor inválido'); return; }
+
+    const installments = Number(formData.installments);
+    if (!Number.isInteger(installments) || installments < 1 || installments > 60) {
+      toast.error('Quantidade de parcelas inválida'); return;
+    }
+    if (!formData.date) { toast.error('Informe a data'); return; }
+
+    const description = formData.notes.trim()
+      ? `${formData.category.trim()} — ${formData.notes.trim()}`
+      : formData.category.trim();
+
+    setBusyKey('create');
     try {
-      await updateExpense.mutateAsync({
-        id: selectedExpense.id, type: formData.type, category: formData.category,
-        value, date: formData.date, status: formData.status,
-        notes: formData.notes || undefined,
+      // TODO(data): o formulário tem uma data só (como o original), que
+      // vira competência do lançamento E vencimento da 1ª parcela. Se um
+      // dia precisar separar "comprei dia X, vence dia Y", abrir os dois
+      // campos — criarLancamentoParcelado já aceita date/firstDueDate.
+      const { entry } = await criarLancamentoParcelado(accountId, {
+        kind: 'despesa',
+        description,
+        totalCents,
+        date: formData.date,
+        installments,
+        firstDueDate: formData.date,
       });
+      if (formData.status === 'pago') {
+        // "Pago" quita o total na data informada (todas as parcelas).
+        // Se o pagamento falhar, a despesa fica lançada em aberto e dá
+        // para pagar pelo botão da linha — nada some.
+        await registrarPagamento(accountId, {
+          kind: 'pagamento',
+          entryIds: [entry.id],
+          amountCents: totalCents,
+          date: formData.date,
+        });
+      }
+      await invalidateConta();
+      toast.success('Despesa criada com sucesso!');
       handleCloseModals();
-    } catch {}
+    } catch (err: any) {
+      console.error('Erro ao criar despesa:', err);
+      toast.error(`Erro ao salvar despesa: ${err.message}`);
+      await invalidateConta();
+    } finally {
+      setBusyKey(null);
+    }
   };
 
-  const handleDelete = async () => {
-    if (!selectedExpense) return;
+  // Cancelar substitui o "Excluir" antigo: marca cancelled no lançamento
+  // e nas parcelas, histórico fica guardado (cancelarLancamento).
+  // TODO(mutacoes): não existe atualizarLancamento — corrigir valor/data
+  // de despesa lançada hoje é cancelar e lançar de novo. Criar a mutação
+  // (com regra para despesa já paga) se a edição voltar a ser necessária.
+  const handleCancelExpense = async () => {
+    if (!selectedAtual) return;
+    setBusyKey('cancel');
     try {
-      await deleteExpense.mutateAsync(selectedExpense.id);
-      setIsDeleteDialogOpen(false);
+      await cancelarLancamento(selectedAtual.id_master);
+      await invalidateConta();
+      toast.success('Despesa cancelada');
+      setIsCancelDialogOpen(false);
       handleCloseModals();
-    } catch {}
+    } catch (err: any) {
+      console.error('Erro ao cancelar despesa:', err);
+      toast.error('Erro ao cancelar despesa: ' + err.message);
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const handleInputChange = (field: keyof ExpenseFormData, value: string) => {
@@ -282,28 +524,31 @@ export default function Expenses() {
         </div>
 
         {/* Summary Card */}
-        <div className="bg-card rounded-xl border border-border mb-4">
+        <div className="bg-card rounded-xl border border-border mb-1">
           <div className="grid grid-cols-3 divide-x divide-border">
             <div className="p-3 text-center">
               <p className="text-[11px] text-muted-foreground mb-0.5">Total</p>
               <p className="text-sm font-bold text-foreground money-display">
-                {formatCurrency(totalExpenses)}
+                {formatBRL(totalExpensesCents)}
               </p>
             </div>
             <div className="p-3 text-center">
               <p className="text-[11px] text-muted-foreground mb-0.5">Já Pago</p>
               <p className="text-sm font-bold text-success money-display">
-                {formatCurrency(totalPaid)}
+                {formatBRL(totalPaidCents)}
               </p>
             </div>
             <div className="p-3 text-center">
               <p className="text-[11px] text-muted-foreground mb-0.5">A Pagar</p>
               <p className="text-sm font-bold text-expense money-display">
-                {formatCurrency(totalPending)}
+                {formatBRL(totalPendingCents)}
               </p>
             </div>
           </div>
         </div>
+        <p className="text-[11px] text-muted-foreground text-center mb-4">
+          Total lançado no mês • Já pago no mês • A pagar inclui vencidos de meses anteriores
+        </p>
 
         {/* Filter Tabs */}
         <div className="flex gap-1 mb-4 bg-secondary rounded-lg p-1">
@@ -328,7 +573,35 @@ export default function Expenses() {
           <div className="flex items-center justify-center py-12">
             <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
           </div>
-        ) : filteredExpenses.length === 0 ? (
+        ) : error ? (
+          <div className="text-center py-16 animate-fade-in">
+            <h3 className="text-lg font-medium text-foreground mb-2">
+              Não consegui carregar suas despesas
+            </h3>
+            <p className="text-sm text-muted-foreground mb-5 max-w-xs mx-auto">
+              Confira sua internet e tente de novo.
+            </p>
+            <Button variant="outline" onClick={() => refetch()}>
+              Tentar novamente
+            </Button>
+          </div>
+        ) : precisaCriarConta ? (
+          <div className="text-center py-16 animate-fade-in">
+            <MoreHorizontal className="mx-auto h-12 w-12 text-muted-foreground/40 mb-4" />
+            <h3 className="text-lg font-medium text-foreground mb-2">
+              Conta ainda não criada
+            </h3>
+            <p className="text-sm text-muted-foreground mb-5 max-w-xs mx-auto">
+              Conclua o primeiro acesso para registrar suas despesas.
+            </p>
+            {/* TODO(rotas): /primeiro-acesso hoje é bloqueada no App.tsx
+                pelo useAdminExists do banco antigo; liberar a rota para
+                usuário logado sem conta quando o auth novo for ligado. */}
+            <Link to="/primeiro-acesso">
+              <Button variant="success">Concluir primeiro acesso</Button>
+            </Link>
+          </div>
+        ) : filteredParcelas.length === 0 ? (
           <div className="text-center py-16 animate-fade-in">
             <MoreHorizontal className="mx-auto h-12 w-12 text-muted-foreground/40 mb-4" />
             <h3 className="text-lg font-medium text-foreground mb-2">
@@ -346,28 +619,33 @@ export default function Expenses() {
           </div>
         ) : (
           <div className="space-y-2">
-            {filteredExpenses.map((expense) => {
-              const Icon = getCategoryIcon(expense.category);
-              const isPago = expense.status === 'pago';
-              
+            {filteredParcelas.map((parcela) => {
+              const categoria = categoriaDe(parcela.entry?.description ?? null);
+              const Icon = getCategoryIcon(categoria);
+              const isPago = parcela.status === 'paga';
+              const isBusy = busyKey === parcela.schedule.id;
+
               return (
                 <div
-                  key={expense.id}
-                  onClick={() => handleOpenEditModal(expense)}
+                  key={parcela.schedule.id}
+                  onClick={() => handleOpenDetailModal(parcela)}
                   className="flex items-center gap-3 p-3 bg-card rounded-xl border border-border cursor-pointer hover:bg-accent/50 transition-colors"
                 >
-                  {/* Quick toggle */}
+                  {/* Pagar / desfazer (estorno) */}
                   <button
-                    onClick={(e) => handleToggleStatus(e, expense)}
+                    onClick={(e) => handleToggleParcela(e, parcela)}
+                    disabled={busyKey !== null}
                     className={cn(
                       'flex-shrink-0 w-7 h-7 rounded-full flex items-center justify-center transition-colors',
                       isPago
                         ? 'text-success hover:text-success/70'
                         : 'text-muted-foreground/40 hover:text-muted-foreground'
                     )}
-                    title={isPago ? 'Marcar como pendente' : 'Marcar como pago'}
+                    title={isPago ? 'Desfazer pagamento' : 'Marcar como pago'}
                   >
-                    {isPago ? <CheckCircle2 size={20} /> : <Circle size={20} />}
+                    {isBusy
+                      ? <Loader2 size={20} className="animate-spin" />
+                      : isPago ? <CheckCircle2 size={20} /> : <Circle size={20} />}
                   </button>
 
                   {/* Icon */}
@@ -378,19 +656,25 @@ export default function Expenses() {
                   {/* Info */}
                   <div className="flex-1 min-w-0">
                     <p className="font-medium text-foreground text-sm truncate">
-                      {expense.category}
+                      {categoria}
                     </p>
-                    <p className="text-xs text-muted-foreground">
-                      {expense.type === 'fixa' ? 'Fixa' : 'Variável'} • {formatShortDate(new Date(expense.date + 'T00:00:00'))}
+                    <p className="text-xs text-muted-foreground truncate">
+                      {parcela.schedule.installmentsTotal > 1
+                        ? `Parcela ${parcela.schedule.number}/${parcela.schedule.installmentsTotal} • `
+                        : ''}
+                      {formatShortDate(new Date(parcela.schedule.dueDate + 'T00:00:00'))}
+                      {parcela.status === 'parcial'
+                        ? ` • falta ${formatBRL(parcela.openCents)}`
+                        : ''}
                     </p>
                   </div>
 
                   {/* Value + Badge */}
                   <div className="flex flex-col items-end gap-1 flex-shrink-0">
                     <p className="font-semibold text-sm text-expense money-display">
-                      -{formatCurrency(expense.value)}
+                      -{formatBRL(parcela.schedule.amountCents)}
                     </p>
-                    <ExpenseStatusBadge expense={expense} />
+                    <ExpenseStatusBadge parcela={parcela} today={today} />
                   </div>
                 </div>
               );
@@ -404,51 +688,64 @@ export default function Expenses() {
         <DialogContent className="sm:max-w-[480px] p-0">
           <ExpenseForm
             title="Nova Despesa"
-            subtitle="Registre uma despesa fixa ou variável."
+            subtitle="Registre uma despesa à vista ou parcelada."
             formData={formData}
             onChange={handleInputChange}
             onSubmit={handleCreate}
             onCancel={handleCloseModals}
-            isPending={createExpense.isPending}
+            isPending={busyKey === 'create'}
           />
         </DialogContent>
       </Dialog>
 
-      {/* ── Edit Modal ── */}
-      <Dialog open={isEditModalOpen} onOpenChange={setIsEditModalOpen}>
+      {/* ── Detail Modal (substitui o editar: sem mutação de edição) ── */}
+      <Dialog open={isDetailModalOpen} onOpenChange={setIsDetailModalOpen}>
         <DialogContent className="sm:max-w-[480px] p-0">
-          <ExpenseForm
-            title="Editar Despesa"
-            subtitle="Atualize os dados da despesa."
-            formData={formData}
-            onChange={handleInputChange}
-            onSubmit={handleUpdate}
-            onCancel={handleCloseModals}
-            isPending={updateExpense.isPending}
-            isEdit
-            isAdmin={isAdmin}
-            onDelete={() => setIsDeleteDialogOpen(true)}
-          />
+          {selectedAtual && (
+            <ExpenseDetail
+              despesa={selectedAtual}
+              today={today}
+              isAdmin={isAdmin}
+              isBusy={busyKey !== null}
+              onPagarProxima={() => {
+                const proxima = selectedAtual.parcelas
+                  .filter((p) => p.openCents > 0)
+                  .sort((a, b) => a.schedule.dueDate.localeCompare(b.schedule.dueDate))[0];
+                if (proxima) void pagarParcela(proxima);
+              }}
+              // Desfazer no detalhe estorna TODOS os pagamentos ativos
+              // da despesa (todas as parcelas pagas), não só o último.
+              onDesfazerPagamento={() =>
+                void estornarPagamentos(
+                  pagamentosAtivosDe(selectedAtual.parcelas.map((p) => p.schedule.id)),
+                  'detail'
+                )
+              }
+              onCancel={handleCloseModals}
+              onCancelarDespesa={() => setIsCancelDialogOpen(true)}
+            />
+          )}
         </DialogContent>
       </Dialog>
 
-      {/* ── Delete Confirmation ── */}
-      <AlertDialog open={isDeleteDialogOpen} onOpenChange={setIsDeleteDialogOpen}>
+      {/* ── Cancel Confirmation ── */}
+      <AlertDialog open={isCancelDialogOpen} onOpenChange={setIsCancelDialogOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Excluir Despesa</AlertDialogTitle>
+            <AlertDialogTitle>Cancelar Despesa</AlertDialogTitle>
             <AlertDialogDescription>
-              Deseja realmente excluir esta despesa? Esta ação não pode ser desfeita.
+              Deseja realmente cancelar esta despesa? Ela sai das listas e dos
+              totais, mas o histórico fica guardado.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogCancel>Voltar</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleDelete}
+              onClick={handleCancelExpense}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              {deleteExpense.isPending && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
-              Excluir
+              {busyKey === 'cancel' && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+              Cancelar despesa
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -467,45 +764,36 @@ interface ExpenseFormProps {
   onSubmit: () => void;
   onCancel: () => void;
   isPending: boolean;
-  isEdit?: boolean;
-  isAdmin?: boolean;
-  onDelete?: () => void;
 }
 
-function ExpenseForm({ 
-  title, subtitle, formData, onChange, onSubmit, onCancel, 
-  isPending, isEdit, isAdmin, onDelete 
+function ExpenseForm({
+  title, subtitle, formData, onChange, onSubmit, onCancel, isPending,
 }: ExpenseFormProps) {
+  // Prévia das parcelas pelo motor (soma exata, resto nas primeiras).
+  const installments = Number(formData.installments);
+  let preview: string | null = null;
+  if (Number.isInteger(installments) && installments > 1 && formData.value) {
+    try {
+      const totalCents = toCents(formData.value);
+      if (totalCents > 0) {
+        const valores = splitInstallments(totalCents, installments);
+        preview = valores.every((v) => v === valores[0])
+          ? `${installments}x de ${formatBRL(valores[0])}`
+          : valores.map((v) => formatBRL(v)).join(' + ');
+      }
+    } catch {
+      preview = null;
+    }
+  }
+
   return (
     <>
       <div className="p-5 border-b border-border">
         <h2 className="text-lg font-bold text-foreground">{title}</h2>
         <p className="text-sm text-muted-foreground mt-1">{subtitle}</p>
       </div>
-      
-      <div className="p-5 space-y-4">
-        {/* Type */}
-        <div className="space-y-1.5">
-          <Label className="text-sm">Tipo *</Label>
-          <div className="inline-flex bg-secondary rounded-lg p-1">
-            {(['fixa', 'variavel'] as const).map(t => (
-              <button
-                key={t}
-                type="button"
-                onClick={() => onChange('type', t)}
-                className={cn(
-                  'px-4 py-2 rounded-md text-sm font-medium transition-all',
-                  formData.type === t
-                    ? 'bg-primary text-primary-foreground shadow-sm'
-                    : 'text-muted-foreground hover:text-foreground'
-                )}
-              >
-                {t === 'fixa' ? 'Fixa' : 'Variável'}
-              </button>
-            ))}
-          </div>
-        </div>
 
+      <div className="p-5 space-y-4">
         {/* Status */}
         <div className="space-y-1.5">
           <Label className="text-sm">Status *</Label>
@@ -531,6 +819,12 @@ function ExpenseForm({
               </button>
             ))}
           </div>
+          {formData.status === 'pago' && installments > 1 && (
+            <p className="text-xs text-muted-foreground">
+              Pago quita todas as parcelas de uma vez. Para pagar só a
+              primeira, salve como Pendente e pague pela lista.
+            </p>
+          )}
         </div>
 
         {/* Category */}
@@ -544,16 +838,32 @@ function ExpenseForm({
           />
         </div>
 
-        {/* Value */}
-        <div className="space-y-1.5">
-          <Label className="text-sm">Valor (R$) *</Label>
-          <SmartValueInput
-            value={formData.value}
-            onChange={(val) => onChange('value', val)}
-            placeholder="0,00"
-            className="max-w-[180px]"
-          />
+        {/* Value + Installments */}
+        <div className="flex gap-4">
+          <div className="space-y-1.5">
+            <Label className="text-sm">Valor (R$) *</Label>
+            <SmartValueInput
+              value={formData.value}
+              onChange={(val) => onChange('value', val)}
+              placeholder="0,00"
+              className="max-w-[180px]"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label className="text-sm">Parcelas</Label>
+            <Input
+              type="number"
+              min={1}
+              max={60}
+              value={formData.installments}
+              onChange={(e) => onChange('installments', e.target.value)}
+              className="h-11 max-w-[90px]"
+            />
+          </div>
         </div>
+        {preview && (
+          <p className="text-xs text-muted-foreground -mt-2">{preview}</p>
+        )}
 
         {/* Date */}
         <div className="space-y-1.5">
@@ -564,6 +874,11 @@ function ExpenseForm({
             onChange={(e) => onChange('date', e.target.value)}
             className="h-11 max-w-[180px]"
           />
+          <p className="text-xs text-muted-foreground">
+            {installments > 1
+              ? 'Vencimento da primeira parcela; as outras vencem mês a mês.'
+              : 'Data do vencimento.'}
+          </p>
         </div>
 
         {/* Notes */}
@@ -580,23 +895,119 @@ function ExpenseForm({
       </div>
 
       <div className="p-5 border-t border-border flex items-center justify-between">
-        <div>
-          {isEdit && isAdmin && onDelete && (
-            <Button 
-              variant="ghost" size="sm"
-              className="text-destructive hover:text-destructive hover:bg-destructive/10"
-              onClick={onDelete}
-            >
-              Excluir
-            </Button>
-          )}
-        </div>
+        <div />
         <div className="flex gap-3">
           <Button variant="outline" onClick={onCancel}>Cancelar</Button>
           <Button variant="success" onClick={onSubmit} disabled={isPending}>
             {isPending && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
             Salvar
           </Button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+// ── Detail Component ─────────────────────────────────────
+
+interface ExpenseDetailProps {
+  despesa: DespesaConsolidada;
+  today: string;
+  isAdmin: boolean;
+  isBusy: boolean;
+  onPagarProxima: () => void;
+  onDesfazerPagamento: () => void;
+  onCancel: () => void;
+  onCancelarDespesa: () => void;
+}
+
+function ExpenseDetail({
+  despesa, today, isAdmin, isBusy,
+  onPagarProxima, onDesfazerPagamento, onCancel, onCancelarDespesa,
+}: ExpenseDetailProps) {
+  const categoria = categoriaDe(despesa.description);
+  const observacoes = observacoesDe(despesa.description);
+  const proximaAberta = despesa.parcelas
+    .filter((p) => p.openCents > 0)
+    .sort((a, b) => a.schedule.dueDate.localeCompare(b.schedule.dueDate))[0];
+
+  return (
+    <>
+      <div className="p-5 border-b border-border">
+        <h2 className="text-lg font-bold text-foreground">{categoria}</h2>
+        <p className="text-sm text-muted-foreground mt-1">
+          {formatBRL(despesa.total_original_cents)}
+          {despesa.qtd_parcelas_total > 1
+            ? ` em ${despesa.qtd_parcelas_total} parcelas • ${despesa.qtd_parcelas_pagas} paga${despesa.qtd_parcelas_pagas === 1 ? '' : 's'}`
+            : ''}
+          {despesa.total_pendente_cents > 0
+            ? ` • falta ${formatBRL(despesa.total_pendente_cents)}`
+            : ' • tudo pago'}
+        </p>
+        {observacoes && (
+          <p className="text-sm text-muted-foreground mt-1">{observacoes}</p>
+        )}
+      </div>
+
+      <div className="p-5 space-y-2">
+        {despesa.parcelas
+          .slice()
+          .sort((a, b) => a.schedule.number - b.schedule.number)
+          .map((parcela) => (
+            <div
+              key={parcela.schedule.id}
+              className="flex items-center justify-between gap-3 text-sm"
+            >
+              <span className="text-muted-foreground">
+                {despesa.qtd_parcelas_total > 1
+                  ? `Parcela ${parcela.schedule.number}/${parcela.schedule.installmentsTotal} • `
+                  : ''}
+                {formatShortDate(new Date(parcela.schedule.dueDate + 'T00:00:00'))}
+                {parcela.status === 'parcial'
+                  ? ` • falta ${formatBRL(parcela.openCents)}`
+                  : ''}
+              </span>
+              <span className="flex items-center gap-2">
+                <span className="font-semibold text-expense money-display">
+                  -{formatBRL(parcela.schedule.amountCents)}
+                </span>
+                <ExpenseStatusBadge parcela={parcela} today={today} />
+              </span>
+            </div>
+          ))}
+        <p className="text-xs text-muted-foreground pt-2">
+          Lançou errado? Cancele a despesa e lance de novo — o histórico
+          fica guardado.
+        </p>
+      </div>
+
+      <div className="p-5 border-t border-border flex items-center justify-between">
+        <div>
+          {isAdmin && (
+            <Button
+              variant="ghost" size="sm"
+              className="text-destructive hover:text-destructive hover:bg-destructive/10"
+              onClick={onCancelarDespesa}
+              disabled={isBusy}
+            >
+              Cancelar despesa
+            </Button>
+          )}
+        </div>
+        <div className="flex gap-3">
+          <Button variant="outline" onClick={onCancel}>Fechar</Button>
+          {despesa.total_pago_cents > 0 && (
+            <Button variant="outline" onClick={onDesfazerPagamento} disabled={isBusy}>
+              {isBusy && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+              Desfazer pagamento
+            </Button>
+          )}
+          {proximaAberta && (
+            <Button variant="success" onClick={onPagarProxima} disabled={isBusy}>
+              {isBusy && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+              Pagar {formatBRL(proximaAberta.openCents)}
+            </Button>
+          )}
         </div>
       </div>
     </>
