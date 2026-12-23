@@ -1,11 +1,29 @@
+// CaixaCertus — Nova venda adaptada à camada de dados nova (banco novo).
+// Leitura: useContaFinanceira (clientesComStats + raw.produtos).
+// Escrita: criarLancamentoParcelado + registrarPagamento (venda à vista
+// já recebida). Valores em centavos (toCents/formatBRL/splitInstallments
+// do motor); reais só na borda dos componentes ainda não migrados.
+// Layout e textos preservados da tela original.
 import { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useServicesProducts } from '@/hooks/useServicesProducts';
-import { useClients } from '@/hooks/useClients';
+import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSubscriptionContext } from '@/contexts/SubscriptionContext';
-import { useEntrySchedules, getDefaultDueDate } from '@/hooks/useEntrySchedules';
-import { supabase } from '@/integrations/supabase/client';
+import {
+  useContaFinanceira,
+  CONTA_FINANCEIRA_KEY,
+} from '@/lib/financeiro/useContaFinanceira';
+import {
+  criarLancamentoParcelado,
+  registrarPagamento,
+} from '@/lib/financeiro/mutacoes';
+import {
+  addDays,
+  centsToReais,
+  formatBRL,
+  splitInstallments,
+  toCents,
+} from '@/lib/financeiro/financeiro';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -28,17 +46,71 @@ import MonthlyPackageOptions from '@/components/entry/MonthlyPackageOptions';
 import ClientSelector from '@/components/entry/ClientSelector';
 import QuickClientDrawer from '@/components/entry/QuickClientDrawer';
 
+// TODO(componentes): ClientSelector, QuickClientDrawer e
+// ServiceProductDrawer ainda leem/gravam no banco antigo por dentro
+// (useClients/useServicesProducts). Esta página já usa a camada nova;
+// esses componentes precisam migrar para clientesComStats/raw.produtos +
+// criarCliente/criarProdutoServico, senão cliente/produto criado no
+// drawer não aparece aqui. EntryItemsList/EntrySummary/
+// InstallmentOptions/MonthlyPackageOptions ainda recebem reais —
+// converter para centavos quando forem migrados.
+
+function todayLocalISO(): string {
+  const now = new Date();
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 10);
+}
+
+/** Vencimento padrão: 30 dias após a data do lançamento (regra atual). */
+function getDefaultDueDate(entryDate: string): string {
+  return addDays(entryDate, 30);
+}
+
 type PaymentMethod = 'pix' | 'cartao_credito' | 'cartao_debito' | 'dinheiro';
 type PaymentStatus = 'pago' | 'pendente';
 
 export default function NewEntry() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { user, accountId } = useAuth();
+  const { user } = useAuth();
+  // TODO(assinatura): SubscriptionContext lê o banco antigo (profiles/
+  // assinatura). Manter o gate até o desenho de assinatura do banco novo
+  // (ver MAPA-ADAPTACAO.md); não bloquear a venda por conta nova sem perfil.
   const { requireSubscriptionForCreate } = useSubscriptionContext();
-  const { clients, isLoading: clientsLoading, refetch: refetchClients } = useClients();
-  const { items: servicesProducts, isLoading: itemsLoading } = useServicesProducts();
-  const { createSchedules } = useEntrySchedules();
+  const queryClient = useQueryClient();
+  const {
+    clientesComStats: clients,
+    raw,
+    precisaCriarConta,
+    isLoading: contaLoading,
+    refetch: refetchConta,
+  } = useContaFinanceira();
+  const clientsLoading = contaLoading;
+  const itemsLoading = contaLoading;
+  // Conta do banco novo, resolvida por owner_id no hook (sem profiles).
+  const accountId = raw.conta?.id ?? null;
+
+  // raw.produtos (price_cents/cost_cents, kind) no formato que o
+  // EntryItemsList atual espera (base_price/cost em reais, type).
+  // stock_quantity/notes não existem no banco novo: valores neutros.
+  const servicesProducts = useMemo(
+    () =>
+      raw.produtos
+        .filter((produto) => produto.active)
+        .map((produto) => ({
+          id: produto.id,
+          user_id: '',
+          type: produto.kind,
+          name: produto.name,
+          base_price: centsToReais(produto.price_cents),
+          cost: centsToReais(produto.cost_cents),
+          stock_quantity: 0,
+          notes: null,
+          created_at: produto.created_at,
+          updated_at: produto.created_at,
+        })),
+    [raw.produtos]
+  );
   
   // Pre-select client from URL if provided
   const urlClientId = searchParams.get('clientId');
@@ -48,15 +120,15 @@ export default function NewEntry() {
   const [entryItems, setEntryItems] = useState<EntryItem[]>([]);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
   const [status, setStatus] = useState<PaymentStatus>('pendente');
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = useState(todayLocalISO);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Billing type state (unified)
   const [billingType, setBillingType] = useState<BillingType>('single');
-  const [dueDate, setDueDate] = useState(() => getDefaultDueDate(new Date().toISOString().split('T')[0]));
+  const [dueDate, setDueDate] = useState(() => getDefaultDueDate(todayLocalISO()));
   const [installmentsTotal, setInstallmentsTotal] = useState('3');
   const [intervalDays, setIntervalDays] = useState('30');
-  const [firstDueDate, setFirstDueDate] = useState(() => getDefaultDueDate(new Date().toISOString().split('T')[0]));
+  const [firstDueDate, setFirstDueDate] = useState(() => getDefaultDueDate(todayLocalISO()));
   const [monthsTotal, setMonthsTotal] = useState('3');
 
   // Service/Product drawer state
@@ -88,26 +160,57 @@ export default function NewEntry() {
     return clients.find(c => c.id === clientId);
   }, [clients, clientId]);
 
-  // Calculate total from all items
-  const totalValue = useMemo(() => {
-    return entryItems.reduce((sum, item) => sum + (item.quantity * item.unitValue), 0);
+  // Total em centavos inteiros: preço unitário convertido uma vez
+  // (toCents) e multiplicado pela quantidade — sem decimal solto.
+  const totalCents = useMemo(() => {
+    return entryItems.reduce(
+      (sum, item) => sum + toCents(item.unitValue) * item.quantity,
+      0
+    );
   }, [entryItems]);
+  // Reais só para os componentes ainda não migrados (resumo/lista).
+  const totalValue = centsToReais(totalCents);
 
-  // Calculate installment value
-  const installmentValue = useMemo(() => {
-    const count = parseInt(installmentsTotal) || 1;
-    return totalValue / count;
-  }, [totalValue, installmentsTotal]);
+  // Prévia de parcelas do motor: soma exata, resto de centavos nas
+  // primeiras (ex.: R$ 189,90/4 = 47,48 + 47,48 + 47,47 + 47,47).
+  // É a mesma divisão que criarLancamentoParcelado grava.
+  const previewParcelasCents = useMemo(() => {
+    if (totalCents <= 0) return [];
+    const count =
+      billingType === 'installment'
+        ? parseInt(installmentsTotal) || 1
+        : billingType === 'monthly_package'
+          ? parseInt(monthsTotal) || 1
+          : 1;
+    try {
+      return splitInstallments(totalCents, count);
+    } catch {
+      return [];
+    }
+  }, [totalCents, billingType, installmentsTotal, monthsTotal]);
 
-  // Calculate monthly value
-  const monthlyValue = useMemo(() => {
-    const count = parseInt(monthsTotal) || 1;
-    return totalValue / count;
-  }, [totalValue, monthsTotal]);
+  const previewParcelasTexto = useMemo(() => {
+    if (previewParcelasCents.length <= 1) return null;
+    const todasIguais = previewParcelasCents.every(
+      (valor) => valor === previewParcelasCents[0]
+    );
+    return todasIguais
+      ? `${previewParcelasCents.length}x de ${formatBRL(previewParcelasCents[0])}`
+      : previewParcelasCents.map((valor) => formatBRL(valor)).join(' + ');
+  }, [previewParcelasCents]);
+
+  // Valor da 1ª parcela/mensalidade (componentes atuais mostram "Nx de R$").
+  // Quando o resto faz as primeiras valerem 1 centavo a mais, a prévia
+  // exata abaixo das opções mostra parcela a parcela.
+  const installmentValue = centsToReais(previewParcelasCents[0] ?? 0);
+  const monthlyValue = centsToReais(previewParcelasCents[0] ?? 0);
 
   // Handle new service/product created from drawer
   const handleServiceProductDrawerClose = () => {
     setIsServiceProductDrawerOpen(false);
+    // Produto criado no drawer entra em raw.produtos após o refetch;
+    // o efeito abaixo adiciona o item pendente à venda.
+    void refetchConta();
   };
 
   // Watch for new items to auto-add after creation
@@ -139,8 +242,11 @@ export default function NewEntry() {
     if (status === 'pendente' && billingType === 'single' && !dueDate) {
       errors.push('Vencimento obrigatório para pendente');
     }
+    if (status === 'pendente' && billingType !== 'single' && !firstDueDate) {
+      errors.push('Informe o vencimento da primeira parcela');
+    }
     return errors;
-  }, [clientId, entryItems.length, totalValue, status, billingType, dueDate]);
+  }, [clientId, entryItems.length, totalValue, status, billingType, dueDate, firstDueDate]);
 
   const isFormValid = validationErrors.length === 0;
 
@@ -176,14 +282,20 @@ export default function NewEntry() {
 
   const handleSubmit = async (markAsPaid: boolean = false) => {
     setShowValidation(true);
-    
+
     // Check subscription before allowing creation
     if (requireSubscriptionForCreate()) {
       return; // Modal will be shown by context
     }
-    
-    if (!user || !accountId) {
+
+    if (!user) {
       toast.error('Você precisa estar logado');
+      return;
+    }
+    if (!accountId) {
+      // TODO(primeiro acesso): tela que chama criarConta() com nome do
+      // negócio, nicho e saldo inicial conferido (MAPA-ADAPTACAO.md).
+      toast.error('Crie sua conta antes de registrar uma venda');
       return;
     }
 
@@ -193,65 +305,91 @@ export default function NewEntry() {
     }
 
     setIsSubmitting(true);
-    
+
     try {
       const finalStatus = markAsPaid ? 'pago' : status;
-      const today = new Date().toISOString().split('T')[0];
-      
-      // Calculate effective due date for single payments
-      const entryDueDate = billingType === 'single' && finalStatus === 'pendente' ? dueDate : null;
-      
-      // Create one transaction per item
-      for (const item of entryItems) {
-        const itemTotal = item.quantity * item.unitValue;
-        
-        const { data: transactionData, error: transactionError } = await supabase
-          .from('transactions')
-          .insert({
-            user_id: user.id,
-            account_id: accountId,
-            client_id: clientId,
-            service_product_id: item.serviceProductId,
-            quantity: item.quantity,
-            amount: itemTotal,
-            type: 'entrada',
-            category: item.type === 'servico' ? 'servico' : 'produto',
-            description: item.name,
-            payment_method: paymentMethod,
-            status: finalStatus,
-            date: date,
-            due_date: entryDueDate,
-            payment_date: finalStatus === 'pago' ? today : null,
-          })
-          .select()
-          .single();
+      const today = todayLocalISO();
+      const jaRecebido = finalStatus === 'pago';
 
-        if (transactionError) throw transactionError;
+      // UM lançamento para a venda inteira (antes: uma transaction por
+      // item, cada uma com suas parcelas — a prévia era do total, mas a
+      // divisão era por item). Agora as parcelas nascem do total, iguais
+      // à prévia. O banco novo não tem item/quantidade/service_product_id
+      // em entries: os itens vão na descrição.
+      // TODO(schema): tabela entry_items (produto, qtd, preço) se a tela
+      // precisar de item a item no relatório.
+      const description = entryItems
+        .map((item) =>
+          item.quantity > 1 ? `${item.quantity}x ${item.name}` : item.name
+        )
+        .join(' + ');
+      const costCents = entryItems.reduce((sum, item) => {
+        const produto = raw.produtos.find((p) => p.id === item.serviceProductId);
+        return sum + (produto?.cost_cents ?? 0) * item.quantity;
+      }, 0);
 
-        // Create schedules if installment or monthly package (only for pending)
-        if (billingType === 'installment' && finalStatus === 'pendente') {
-          await createSchedules.mutateAsync({
-            entry_id: transactionData.id,
-            schedule_type: 'installment',
-            total_value: itemTotal,
-            installments_total: parseInt(installmentsTotal) || 1,
-            first_due_date: firstDueDate,
-            interval_days: parseInt(intervalDays) || 30,
+      // À vista já recebida = 1 parcela vencendo na data do lançamento,
+      // quitada logo abaixo no mesmo fluxo. Parcelado/pacote pendente =
+      // parcelas do motor (soma exata, resto nas primeiras).
+      const installments = jaRecebido
+        ? 1
+        : billingType === 'installment'
+          ? parseInt(installmentsTotal) || 1
+          : billingType === 'monthly_package'
+            ? parseInt(monthsTotal) || 1
+            : 1;
+      const firstDue = jaRecebido
+        ? date
+        : billingType === 'single'
+          ? dueDate
+          : firstDueDate;
+
+      const { entry } = await criarLancamentoParcelado(accountId, {
+        kind: 'venda',
+        clientId,
+        description,
+        totalCents,
+        costCents,
+        date,
+        installments,
+        firstDueDate: firstDue,
+        monthly: billingType === 'monthly_package',
+        intervalDays: parseInt(intervalDays) || 30,
+      });
+
+      if (jaRecebido) {
+        try {
+          const { creditCents } = await registrarPagamento(accountId, {
+            kind: 'recebimento',
+            entryIds: [entry.id],
+            amountCents: totalCents,
+            date: today,
+            method: paymentMethod,
+            clientId,
           });
-        } else if (billingType === 'monthly_package' && finalStatus === 'pendente') {
-          await createSchedules.mutateAsync({
-            entry_id: transactionData.id,
-            schedule_type: 'monthly_package',
-            total_value: itemTotal,
-            installments_total: parseInt(monthsTotal) || 1,
-            first_due_date: firstDueDate,
-            interval_days: 30,
+          if (creditCents > 0) {
+            toast.info(
+              `Crédito de ${formatBRL(creditCents)} ficou para o cliente`
+            );
+          }
+        } catch (paymentError: any) {
+          // Lançamento já criado: não deixar salvar de novo (duplicaria a
+          // venda). A parcela fica em aberto para receber em Cobranças.
+          console.error('Erro ao registrar recebimento:', paymentError);
+          await queryClient.invalidateQueries({
+            queryKey: [CONTA_FINANCEIRA_KEY],
           });
+          toast.error(
+            'Venda criada, mas o recebimento não foi registrado. Receba em Cobranças.'
+          );
+          navigate('/lancamentos?status=a_vencer');
+          return;
         }
       }
 
+      await queryClient.invalidateQueries({ queryKey: [CONTA_FINANCEIRA_KEY] });
       toast.success('Lançamento criado com sucesso!');
-      
+
       // Navigate with appropriate filter
       const targetFilter = finalStatus === 'pago' ? 'pago' : 'a_vencer';
       navigate(`/lancamentos?status=${targetFilter}`);
@@ -287,6 +425,16 @@ export default function NewEntry() {
 
           {/* Form Body */}
           <div className="p-5 space-y-5">
+            {!contaLoading && precisaCriarConta && (
+              <div className="bg-warning/10 border border-warning/30 rounded-lg p-3 flex items-start gap-2">
+                <AlertCircle size={16} className="text-warning flex-shrink-0 mt-0.5" />
+                <p className="text-sm text-foreground">
+                  Sua conta ainda não foi criada. Conclua o primeiro acesso
+                  antes de registrar uma venda.
+                </p>
+              </div>
+            )}
+
             {/* Cliente */}
             <div className="space-y-1.5">
               <Label className="text-sm">Cliente *</Label>
@@ -426,6 +574,14 @@ export default function NewEntry() {
                     monthlyValue={monthlyValue}
                   />
                 )}
+
+                {/* Prévia exata do motor (soma = total, resto nas primeiras) */}
+                {previewParcelasTexto && (
+                  <p className="text-xs text-muted-foreground text-center">
+                    Parcelas exatas: {previewParcelasTexto} ={' '}
+                    {formatBRL(totalCents)}
+                  </p>
+                )}
               </div>
             )}
 
@@ -509,7 +665,7 @@ export default function NewEntry() {
         open={isQuickClientDrawerOpen}
         onOpenChange={setIsQuickClientDrawerOpen}
         onClientCreated={async (newClientId) => {
-          await refetchClients();
+          await refetchConta();
           setClientId(newClientId);
         }}
       />
