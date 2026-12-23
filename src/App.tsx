@@ -1,3 +1,11 @@
+// CaixaCertus — porta de entrada no banco novo (branch
+// reconstrucao-nucleo). Gate: logado + precisaCriarConta →
+// /primeiro-acesso; com conta → dashboard; deslogado → login.
+// Saíram useAdminExists e a dependência de profiles/assinatura
+// antiga do caminho principal. Rotas públicas intactas
+// (/reset-password, /privacidade, /termos, /lgpd). Admin/Equipe
+// seguem roteadas mas fora do caminho (sem papel de sistema no
+// banco novo); nada foi apagado. Ver README-ENTRADA.md.
 import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -6,7 +14,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth, isSupabaseConfigured, supabaseConnectionError } from "@/contexts/AuthContext";
 import { SubscriptionProvider } from "@/contexts/SubscriptionContext";
 import { AlertTriangle, Loader2 } from "lucide-react";
-import { useAdminExists } from "@/hooks/useAdminExists";
+import { useContaFinanceira } from "@/lib/financeiro/useContaFinanceira";
 
 import Login from "./pages/Login";
 import FirstAccess from "./pages/FirstAccess";
@@ -28,7 +36,9 @@ import PrivacyPolicy from "./pages/PrivacyPolicy";
 import TermsOfUse from "./pages/TermsOfUse";
 import AdminSubscriptions from "./pages/AdminSubscriptions";
 import LGPD from "./pages/LGPD";
-import Welcome from "./pages/Welcome";
+// TODO(boas-vindas): Welcome lê/grava `profiles` do banco antigo; rota
+// redireciona para o dashboard até a tela ser refeita no banco novo.
+// import Welcome from "./pages/Welcome";
 import Cobrancas from "./pages/Cobrancas";
 import Reports from "./pages/Reports";
 
@@ -59,10 +69,12 @@ const queryClient = new QueryClient();
 
 function AppRoutes() {
   const { isAuthenticated, isAuthReady, isLoading } = useAuth();
-  const { adminExists, isLoading: isAdminCheckLoading } = useAdminExists();
+  // Banco novo: sem useAdminExists/profiles. O destino de quem está
+  // logado depende de já ter conta do negócio (accounts.owner_id).
+  const { precisaCriarConta, isLoading: isLoadingConta, error: contaError } = useContaFinanceira();
 
-  // Block all route rendering until auth and admin check are ready
-  if (!isAuthReady || isLoading || isAdminCheckLoading) {
+  // Block all route rendering until auth (and, se logado, a conta) ready
+  if (!isAuthReady || isLoading || (isAuthenticated && isLoadingConta)) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
         <div className="flex flex-col items-center gap-2">
@@ -73,23 +85,27 @@ function AppRoutes() {
     );
   }
 
-  // Determine root redirect based on admin existence and auth state
+  // Raiz: deslogado vê login; logado sem conta vai ao primeiro
+  // acesso; logado com conta vai ao dashboard. Erro de leitura da
+  // conta cai no dashboard, onde o ProtectedRoute mostra o erro com
+  // "tentar de novo" (nunca recria conta por falha de rede).
   const getRootElement = () => {
-    if (isAuthenticated) {
-      return <Navigate to="/dashboard" replace />;
+    if (!isAuthenticated) {
+      return <Login />;
     }
-    // If no admin exists, redirect to first-access for initial setup
-    if (!adminExists) {
+    if (precisaCriarConta && !contaError) {
       return <Navigate to="/primeiro-acesso" replace />;
     }
-    // Otherwise show login
-    return <Login />;
+    return <Navigate to="/dashboard" replace />;
   };
 
-  // Block first-access if admin already exists
+  // Primeiro acesso é só para quem está logado e ainda não tem conta.
   const getFirstAccessElement = () => {
-    if (adminExists) {
+    if (!isAuthenticated) {
       return <Navigate to="/" replace />;
+    }
+    if (!precisaCriarConta || contaError) {
+      return <Navigate to="/dashboard" replace />;
     }
     return <FirstAccess />;
   };
@@ -102,13 +118,11 @@ function AppRoutes() {
       <Route path="/privacidade" element={<PrivacyPolicy />} />
       <Route path="/termos" element={<TermsOfUse />} />
       <Route path="/lgpd" element={<LGPD />} />
+      {/* TODO(boas-vindas): Welcome depende de `profiles`; fora do
+          caminho no MVP, sem apagar a tela. */}
       <Route
         path="/boas-vindas"
-        element={
-          <ProtectedRoute>
-            <Welcome />
-          </ProtectedRoute>
-        }
+        element={<Navigate to="/dashboard" replace />}
       />
       <Route
         path="/dashboard"
@@ -174,6 +188,9 @@ function AppRoutes() {
           </ProtectedRoute>
         }
       />
+        {/* TODO(equipe): Team lê profiles/user_roles do banco antigo;
+            requireAdmin passa para o dono no MVP, mas a tela precisa
+            ser refeita antes de liberar no menu. */}
         <Route
           path="/configuracoes/equipe"
           element={
@@ -182,6 +199,8 @@ function AppRoutes() {
             </ProtectedRoute>
           }
         />
+        {/* TODO(admin): AdminSubscriptions fora do caminho no MVP
+            (isSystemAdmin sempre false sem profiles). */}
         <Route
           path="/assinaturas"
           element={
