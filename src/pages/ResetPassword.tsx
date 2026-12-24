@@ -18,38 +18,95 @@ export default function ResetPassword() {
   const [error, setError] = useState('');
   const [isValidSession, setIsValidSession] = useState(false);
   const [isCheckingSession, setIsCheckingSession] = useState(true);
+  const [sessionError, setSessionError] = useState('');
+  const [checkAttempt, setCheckAttempt] = useState(0);
 
   useEffect(() => {
-    // Check if we have a valid recovery session
-    const checkSession = async () => {
-      const { data: { session } } = await supabase.auth.getSession();
-      
-      // Check if URL has recovery/invite token (hash fragment)
-      const hashParams = new URLSearchParams(window.location.hash.substring(1));
-      const accessToken = hashParams.get('access_token');
-      const type = hashParams.get('type');
-      
-      // Accept both recovery (password reset) and invite (operator invite) types
-      if ((type === 'recovery' || type === 'invite' || type === 'signup') && accessToken) {
-        // Set the session with the token
-        const { error } = await supabase.auth.setSession({
-          access_token: accessToken,
-          refresh_token: hashParams.get('refresh_token') || '',
-        });
-        
-        if (!error) {
-          setIsValidSession(true);
-        }
-      } else if (session) {
-        // Already have a session (might be from recovery/invite flow)
-        setIsValidSession(true);
+    // Nunca spinner infinito: toda chamada tem teto de tempo e o
+    // finally sempre desliga o "verificando", com erro claro na tela.
+    let cancelled = false;
+    const withTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
+      let timeoutId: number | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<T>((_, reject) => {
+            timeoutId = window.setTimeout(
+              () => reject(new Error('timeout')),
+              ms,
+            );
+          }),
+        ]);
+      } finally {
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
       }
-      
-      setIsCheckingSession(false);
+    };
+
+    const checkSession = async () => {
+      setIsCheckingSession(true);
+      setSessionError('');
+      try {
+        const hashParams = new URLSearchParams(window.location.hash.substring(1));
+        const accessToken = hashParams.get('access_token');
+        const refreshToken = hashParams.get('refresh_token');
+        const type = hashParams.get('type');
+        const hashError =
+          hashParams.get('error_description') || hashParams.get('error');
+
+        if (hashError) {
+          if (!cancelled) {
+            setIsValidSession(false);
+            setSessionError(
+              'Este link expirou ou já foi usado. Solicite um novo link.',
+            );
+          }
+          return;
+        }
+
+        // Accept recovery (password reset), invite and signup types.
+        if ((type === 'recovery' || type === 'invite' || type === 'signup') && accessToken) {
+          const { error } = await withTimeout(
+            supabase.auth.setSession({
+              access_token: accessToken,
+              refresh_token: refreshToken || '',
+            }),
+            10000,
+          );
+          if (cancelled) return;
+          if (error) {
+            setIsValidSession(false);
+            setSessionError(
+              'Este link expirou ou já foi usado. Solicite um novo link.',
+            );
+          } else {
+            setIsValidSession(true);
+          }
+          return;
+        }
+
+        // Sem hash: o client pode já ter consumido o link e criado a
+        // sessão (detectSessionInUrl). Sessão existente = pode trocar.
+        const { data: { session } } = await withTimeout(
+          supabase.auth.getSession(),
+          10000,
+        );
+        if (!cancelled) setIsValidSession(!!session);
+      } catch (err) {
+        console.error('Reset session check error:', err);
+        if (!cancelled) {
+          setIsValidSession(false);
+          setSessionError(
+            'Demorou demais para validar o link. Confira sua conexão e tente de novo.',
+          );
+        }
+      } finally {
+        if (!cancelled) setIsCheckingSession(false);
+      }
     };
 
     checkSession();
-  }, []);
+    return () => { cancelled = true; };
+  }, [checkAttempt]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -69,9 +126,12 @@ export default function ResetPassword() {
     setIsLoading(true);
 
     try {
-      const { error } = await supabase.auth.updateUser({
-        password: newPassword,
-      });
+      const { error } = await Promise.race([
+        supabase.auth.updateUser({ password: newPassword }),
+        new Promise<never>((_, reject) =>
+          window.setTimeout(() => reject(new Error('timeout')), 15000),
+        ),
+      ]);
 
       if (error) {
         console.error('Password update error:', error);
@@ -84,8 +144,13 @@ export default function ResetPassword() {
         description: 'Sua senha foi alterada com sucesso.',
       });
 
-      // Sign out and redirect to login
-      await supabase.auth.signOut();
+      // Sign out and redirect to login (sem travar se o signOut demorar)
+      try {
+        await Promise.race([
+          supabase.auth.signOut(),
+          new Promise((resolve) => window.setTimeout(resolve, 5000)),
+        ]);
+      } catch { /* senha já trocada; segue para o login */ }
       navigate('/', { replace: true });
     } catch (err) {
       console.error('Password reset error:', err);
@@ -98,7 +163,10 @@ export default function ResetPassword() {
   if (isCheckingSession) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
-        <Loader2 className="h-8 w-8 animate-spin text-primary" />
+        <div className="flex flex-col items-center gap-2">
+          <Loader2 className="h-8 w-8 animate-spin text-primary" />
+          <span className="text-sm text-muted-foreground">Validando seu link...</span>
+        </div>
       </div>
     );
   }
@@ -112,9 +180,20 @@ export default function ResetPassword() {
           </div>
           <h1 className="text-xl font-bold text-foreground mb-2">Link inválido ou expirado</h1>
           <p className="text-muted-foreground mb-6">
-            O link de recuperação não é válido ou já expirou. Solicite um novo link.
+            {sessionError ||
+              'O link de recuperação não é válido ou já expirou. Solicite um novo link.'}
           </p>
-          <Button onClick={() => navigate('/')} className="w-full">
+          <Button
+            onClick={() => setCheckAttempt((n) => n + 1)}
+            className="w-full mb-3"
+          >
+            Tentar de novo
+          </Button>
+          <Button
+            onClick={() => navigate('/')}
+            variant="outline"
+            className="w-full"
+          >
             Voltar para o login
           </Button>
         </div>
