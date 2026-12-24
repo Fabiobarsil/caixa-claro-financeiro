@@ -64,6 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const initializingRef = useRef(false);
+  const isAuthReadyRef = useRef(false);
   const queryClient = useQueryClient();
 
   const fetchUserData = useCallback(async (supabaseUser: SupabaseUser): Promise<User> => {
@@ -142,6 +143,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const finalizeAuthState = (source: string) => {
       if (!mounted) return;
       setIsLoading(false);
+      isAuthReadyRef.current = true;
       setIsAuthReady(true);
       console.debug('[Auth]', 'Auth ready true', { source });
     };
@@ -175,50 +177,60 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // Set up auth state listener — this is the SINGLE source of truth.
     // We do NOT call getSession() separately to avoid race conditions.
     // The INITIAL_SESSION event fires immediately and covers the initial load.
+    //
+    // DEADLOCK (corrigido 24/12/2026): NUNCA aguardar query Supabase
+    // dentro do callback do onAuthStateChange — o client segura o lock
+    // de auth durante o evento (inclusive INITIAL_SESSION com
+    // detectSessionInUrl do link de convite/recuperação) e a query da
+    // conta fica esperando o lock para sempre: "Carregando..." eterno
+    // no dashboard. Todo evento é adiado com setTimeout(0), para fora
+    // do callback, antes de qualquer leitura.
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
-      async (event, session) => {
+      (event, session) => {
         console.debug('[Auth]', `Auth state change: ${event}`, { hasSession: !!session });
-
         if (!mounted) return;
-
-        try {
-          if (event === 'INITIAL_SESSION') {
-            // First load — process session if exists
-            if (session?.user) {
-              await safeFetchAndSetUser(session.user, 'INITIAL_SESSION');
-            } else {
-              setUser(null);
-            }
-            // Always finalize on INITIAL_SESSION regardless of outcome
-            finalizeAuthState('INITIAL_SESSION');
-          } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-            if (session?.user) {
-              // Use setTimeout to avoid Supabase deadlock on token refresh
-              // (account fetch uses the same client that's emitting the event)
-              setTimeout(async () => {
-                if (!mounted) return;
+        setTimeout(async () => {
+          if (!mounted) return;
+          try {
+            if (event === 'INITIAL_SESSION') {
+              if (session?.user) {
+                await safeFetchAndSetUser(session.user, 'INITIAL_SESSION');
+              } else {
+                setUser(null);
+              }
+              finalizeAuthState('INITIAL_SESSION');
+            } else if (
+              event === 'SIGNED_IN' ||
+              event === 'TOKEN_REFRESHED' ||
+              event === 'USER_UPDATED' ||
+              // Link de recuperação/convite: sessão válida, usuário
+              // precisa existir no contexto (tela de criar senha e
+              // destino pós-troca dependem disso).
+              event === 'PASSWORD_RECOVERY'
+            ) {
+              if (session?.user) {
                 await safeFetchAndSetUser(session.user, `event:${event}`);
                 finalizeAuthState(`event:${event}`);
-              }, 0);
+              }
+            } else if (event === 'SIGNED_OUT') {
+              setUser(null);
+              queryClient.clear();
+              finalizeAuthState('SIGNED_OUT');
             }
-          } else if (event === 'SIGNED_OUT') {
-            setUser(null);
-            queryClient.clear();
-            finalizeAuthState('SIGNED_OUT');
+          } catch (error) {
+            console.debug('[Auth]', 'Auth state change handler error', { event, error });
+            if (mounted) {
+              setUser(null);
+              finalizeAuthState(`error:${event}`);
+            }
           }
-        } catch (error) {
-          console.debug('[Auth]', 'Auth state change handler error', { event, error });
-          if (mounted) {
-            setUser(null);
-            finalizeAuthState(`error:${event}`);
-          }
-        }
+        }, 0);
       }
     );
 
     // Safety net: if INITIAL_SESSION never fires within 5s, unblock the app
     const safetyTimeout = window.setTimeout(() => {
-      if (mounted && !isAuthReady) {
+      if (mounted && !isAuthReadyRef.current) {
         console.debug('[Auth]', 'Safety timeout — forcing auth ready');
         finalizeAuthState('safety-timeout');
       }
