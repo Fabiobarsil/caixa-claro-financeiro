@@ -10,7 +10,8 @@ import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { useEffect, useState } from "react";
 import { AuthProvider, useAuth, isSupabaseConfigured, supabaseConnectionError } from "@/contexts/AuthContext";
 import { SubscriptionProvider } from "@/contexts/SubscriptionContext";
 import { AlertTriangle, Loader2 } from "lucide-react";
@@ -67,14 +68,88 @@ function SupabaseConfigError() {
 
 const queryClient = new QueryClient();
 
+// Link de e-mail (convite/recuperação/confirmação) cai na RAIZ com
+// #access_token=...&type=recovery|invite|signup (Site URL do
+// Supabase). Sem este desvio, a raiz mandava direto ao dashboard e
+// a pessoa nunca criava a senha. Preserva o hash inteiro.
+const AUTH_HASH_TYPES = ["recovery", "invite", "signup"];
+function authHashType(hash: string): string | null {
+  if (!hash || hash.length < 2) return null;
+  const params = new URLSearchParams(hash.replace(/^#/, ""));
+  const type = params.get("type");
+  return type && AUTH_HASH_TYPES.includes(type) && params.get("access_token")
+    ? type
+    : null;
+}
+// Rotas públicas NUNCA esperam auth/conta: se a leitura da conta
+// travar, /reset-password (e legais) têm que abrir mesmo assim.
+const PUBLIC_PATHS = ["/reset-password", "/privacidade", "/termos", "/lgpd"];
+
 function AppRoutes() {
+  const location = useLocation();
   const { isAuthenticated, isAuthReady, isLoading } = useAuth();
   // Banco novo: sem useAdminExists/profiles. O destino de quem está
   // logado depende de já ter conta do negócio (accounts.owner_id).
   const { precisaCriarConta, isLoading: isLoadingConta, error: contaError } = useContaFinanceira();
 
-  // Block all route rendering until auth (and, se logado, a conta) ready
-  if (!isAuthReady || isLoading || (isAuthenticated && isLoadingConta)) {
+  // Spinner eterno, nunca: gate travado >12s vira erro visível com
+  // tentar de novo (recarregar), em vez de "Carregando..." para sempre.
+  const gateLoading = !isAuthReady || isLoading || (isAuthenticated && isLoadingConta);
+  const [gateTimedOut, setGateTimedOut] = useState(false);
+  useEffect(() => {
+    if (!gateLoading) { setGateTimedOut(false); return; }
+    const id = window.setTimeout(() => setGateTimedOut(true), 12000);
+    return () => window.clearTimeout(id);
+  }, [gateLoading]);
+
+  // 1) Link de e-mail na raiz -> criar senha, hash preservado.
+  if (location.pathname === "/" && authHashType(location.hash)) {
+    return (
+      <Navigate
+        to={{ pathname: "/reset-password", hash: location.hash }}
+        replace
+      />
+    );
+  }
+
+  // 2) Rotas públicas fora do gate de auth/conta.
+  if (PUBLIC_PATHS.includes(location.pathname)) {
+    return (
+      <Routes>
+        <Route path="/reset-password" element={<ResetPassword />} />
+        <Route path="/privacidade" element={<PrivacyPolicy />} />
+        <Route path="/termos" element={<TermsOfUse />} />
+        <Route path="/lgpd" element={<LGPD />} />
+      </Routes>
+    );
+  }
+
+  // Block route rendering until auth (and, se logado, a conta) ready
+  // — com teto de 12s: passou disso, erro visível + tentar de novo.
+  if (gateLoading) {
+    if (gateTimedOut) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-background p-4">
+          <div className="max-w-md w-full text-center">
+            <AlertTriangle className="h-12 w-12 text-warning mx-auto mb-4" />
+            <h1 className="text-xl font-bold text-foreground mb-2">
+              Demorou mais que o normal
+            </h1>
+            <p className="text-muted-foreground mb-6">
+              Não consegui carregar sua conta. Pode ser a conexão.
+              Tente de novo; se continuar, fale com o suporte.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex h-11 items-center justify-center rounded-md bg-primary px-6 text-sm font-semibold text-primary-foreground hover:bg-primary/90"
+            >
+              Tentar de novo
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
         <div className="flex flex-col items-center gap-2">
