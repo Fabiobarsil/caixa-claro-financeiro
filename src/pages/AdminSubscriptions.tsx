@@ -423,8 +423,8 @@ export default function AdminSubscriptions() {
                             <TableCell>
                               <div className="flex flex-col gap-1">
                                 <Badge variant="secondary">
-                                  {sub.tier ?? sub.plan ?? 'sem plano'}
-                                  {sub.tier && sub.plan ? ` · ${sub.plan}` : ''}
+                                  {sub.plan === 'vitalicio' ? 'Vitalício' : sub.tier ?? sub.plan ?? 'sem plano'}
+                                  {sub.plan !== 'vitalicio' && sub.tier && sub.plan ? ` · ${sub.plan}` : ''}
                                 </Badge>
                                 <span className="text-xs text-muted-foreground">
                                   {sub.tipoPlano === 'equipe' ? 'Equipe' : 'Individual'}
@@ -447,7 +447,7 @@ export default function AdminSubscriptions() {
                             </TableCell>
                             <TableCell>{sub.lastSignInAt ? formatTimeAgo(sub.lastSignInAt) : '-'}</TableCell>
                             <TableCell>{formatDate(sub.startDate)}</TableCell>
-                            <TableCell>{formatDate(sub.expirationDate)}</TableCell>
+                            <TableCell>{sub.plan === 'vitalicio' ? 'Nunca' : formatDate(sub.expirationDate)}</TableCell>
                           </TableRow>
                         ))}
                         {subscribers.rows.length === 0 && (

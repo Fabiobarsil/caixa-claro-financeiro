@@ -71,6 +71,7 @@ const PLAN_LABEL: Record<string, string> = {
   mensal: 'Plano Mensal',
   semestral: 'Plano Semestral',
   anual: 'Plano Anual',
+  vitalicio: 'Vitalício',
 };
 
 const STOCK_PREF_KEY = 'caixacertus-stock-enabled';
@@ -337,6 +338,13 @@ export default function Settings() {
       };
     }
     const planLabel = subscription.plan ? PLAN_LABEL[subscription.plan] ?? subscription.plan : 'Plano';
+    if (subscription.plan === 'vitalicio') {
+      return {
+        badge: <Badge>VITALÍCIO</Badge>,
+        title: 'Vitalício',
+        subtitle: 'Assinatura vitalícia — nunca expira',
+      };
+    }
     const until = subscription.current_period_end
       ? ` até ${format(new Date(`${subscription.current_period_end}T12:00:00`), 'dd/MM/yyyy')}`
       : '';
@@ -414,13 +422,13 @@ export default function Settings() {
             </div>
             {/* TODO(assinatura): trocar pela página de vendas/checkout
                 Kiwify definitivo quando trial e cobrança forem ligados. */}
-            <Button
+            {subscription?.plan !== 'vitalicio' && (<Button
               className="w-full justify-between"
               onClick={() => window.open('https://certus.innoveservice.com.br/', '_blank', 'noopener')}
             >
               Ver Planos
               <ChevronRight size={18} />
-            </Button>
+            </Button>)}
           </div>
         </div>)}
 
