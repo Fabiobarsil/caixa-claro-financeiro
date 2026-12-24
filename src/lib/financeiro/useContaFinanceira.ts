@@ -105,7 +105,28 @@ function monthBounds(month?: string): { start: string; end: string } {
   return { start: base, end: `${base.slice(0, 8)}${String(last).padStart(2, '0')}` };
 }
 
-async function fetchConta(userId: string): Promise<ContaFinanceiraRaw> {
+// Teto de tempo da leitura da conta: query travada (lock de auth,
+// rede) NÃO pode virar "Carregando..." eterno — estoura em erro e a
+// tela mostra "tentar de novo" (ProtectedRoute/App).
+const FETCH_TIMEOUT_MS = 12000;
+async function withFetchTimeout<T>(promise: Promise<T>): Promise<T> {
+  let timeoutId: number | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timeoutId = window.setTimeout(
+          () => reject(new Error('Tempo esgotado ao carregar sua conta. Confira sua conexão e tente de novo.')),
+          FETCH_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+  }
+}
+
+async function fetchContaInner(userId: string): Promise<ContaFinanceiraRaw> {
   // Banco novo: a conta é resolvida por owner_id (não há profiles.account_id).
   const { data: conta, error: contaError } = await db
     .from('accounts').select('*').eq('owner_id', userId)
@@ -141,6 +162,10 @@ async function fetchConta(userId: string): Promise<ContaFinanceiraRaw> {
   };
 }
 
+function fetchConta(userId: string): Promise<ContaFinanceiraRaw> {
+  return withFetchTimeout(fetchContaInner(userId));
+}
+
 /**
  * @param month mês de referência 'yyyy-MM' (padrão: mês atual), mesmo
  *              parâmetro que useDashboard(selectedMonth) já recebe.
@@ -151,6 +176,10 @@ export function useContaFinanceira(month?: string) {
     queryKey: [CONTA_FINANCEIRA_KEY, user?.id],
     queryFn: () => fetchConta(user!.id),
     enabled: !!user?.id,
+    // Retry curto: padrão (3x com backoff) segurava o spinner por
+    // muito tempo em erro de rede/RLS. 1 retry e erro visível.
+    retry: 1,
+    retryDelay: 1000,
   });
 
   const derived = useMemo(() => {
