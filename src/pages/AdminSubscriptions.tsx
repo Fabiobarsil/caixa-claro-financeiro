@@ -1,4 +1,24 @@
-import { useState, useEffect } from 'react';
+// CaixaCertus — Gestão de Assinaturas (super admin) no banco novo.
+// Destino na branch reconstrucao-nucleo: src/pages/AdminSubscriptions.tsx
+//
+// Banco novo (caixacertus-novo): assinantes = accounts + subscriptions
+// (não há mais v_subscriptions_panel / profiles). Eventos e requisições
+// vêm de webhook_events / webhook_requests, que NÃO têm política para
+// usuário comum: a leitura só funciona depois de aplicar o
+// SCHEMA-ADMIN.sql (policies de leitura para super admin). Sem isso, as
+// abas mostram estado honesto de bloqueio — nunca lista vazia fingindo
+// que não há dado.
+//
+// Papel super admin: tabela public.system_admins (ver SCHEMA-ADMIN.sql).
+// Esta página confere o próprio usuário nessa tabela e também aceita o
+// isSystemAdmin do AuthContext.
+// TODO(admin): AuthContext ainda devolve isSystemAdmin=false sempre;
+// quando ele passar a ler system_admins, o item "Assinaturas" aparece
+// no menu do Owner e esta conferência local vira só redundância.
+// Nada de e-mail/senha/token hardcoded aqui: quem é Owner é dado no
+// banco, gravado pelo painel/service_role, nunca pelo client.
+
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, Users, FileText, Activity, RefreshCw, Send, ShieldAlert, Loader2 } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
@@ -15,15 +35,38 @@ import { ptBR } from 'date-fns/locale';
 import AppLayout from '@/components/AppLayout';
 import { useAuth } from '@/contexts/AuthContext';
 
-interface Subscriber {
+// Tabelas do banco novo fora de integrations/supabase/types.ts (banco
+// antigo). Regerar os tipos do projeto caixacertus-novo e remover o cast.
+const db = supabase as any;
+
+interface AccountRow {
   id: string;
+  owner_id: string;
+  owner_email: string | null;
+  business_name: string;
+  niche: string;
+  created_at: string;
+}
+
+interface SubscriptionRow {
+  id: string;
+  account_id: string;
+  plan: string | null; // mensal | semestral | anual
+  status: string; // trial | ativa | cancelada | vencida | pendente
+  started_at: string | null;
+  current_period_end: string | null;
+  created_at: string;
+}
+
+interface Subscriber {
+  accountId: string;
   email: string;
   name: string;
-  subscription_status: string;
-  subscription_plan: string | null;
-  subscription_start_date: string | null;
-  subscription_expiration_date: string | null;
-  is_system_admin: boolean;
+  isSystemAdmin: boolean;
+  plan: string | null;
+  status: string; // status da assinatura ou 'sem_assinatura'
+  startDate: string | null;
+  expirationDate: string | null;
 }
 
 interface WebhookRequest {
@@ -31,29 +74,39 @@ interface WebhookRequest {
   created_at: string;
   status_code: number;
   reason: string | null;
-  raw_body: string | null;
 }
 
 interface WebhookEvent {
   id: string;
   created_at: string;
-  email: string;
-  raw_event: string;
-  normalized_event: string;
-  normalized_plan: string | null;
-  subscription_status_applied: string;
-  success: boolean;
+  email: string | null;
+  event_type: string | null;
+  plan: string | null;
+  status_applied: string | null;
+  success: boolean | null;
   error_message: string | null;
+  processed: boolean;
+}
+
+type TabState<T> = { rows: T[]; error: string | null };
+
+const EMPTY = <T,>(): TabState<T> => ({ rows: [], error: null });
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String((err as any)?.message ?? err);
 }
 
 export default function AdminSubscriptions() {
   const navigate = useNavigate();
   const { toast } = useToast();
-  const { isSystemAdmin, isLoading: authLoading } = useAuth();
-  const [subscribers, setSubscribers] = useState<Subscriber[]>([]);
-  const [webhookRequests, setWebhookRequests] = useState<WebhookRequest[]>([]);
-  const [webhookEvents, setWebhookEvents] = useState<WebhookEvent[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const { user, isSystemAdmin: contextIsSystemAdmin, isLoading: authLoading } = useAuth();
+
+  // null = ainda conferindo; true/false = papel confirmado no banco.
+  const [roleCheck, setRoleCheck] = useState<boolean | null>(null);
+  const [subscribers, setSubscribers] = useState<TabState<Subscriber>>(EMPTY);
+  const [webhookRequests, setWebhookRequests] = useState<TabState<WebhookRequest>>(EMPTY);
+  const [webhookEvents, setWebhookEvents] = useState<TabState<WebhookEvent>>(EMPTY);
+  const [isLoading, setIsLoading] = useState(false);
 
   // Simulator state
   const [simEmail, setSimEmail] = useState('');
@@ -61,66 +114,107 @@ export default function AdminSubscriptions() {
   const [simProduct, setSimProduct] = useState('');
   const [isSimulating, setIsSimulating] = useState(false);
 
-  // Redirect non-system-admins
-  useEffect(() => {
-    if (!authLoading && !isSystemAdmin) {
-      navigate('/configuracoes');
-    }
-  }, [authLoading, isSystemAdmin, navigate]);
+  const isSystemAdmin = contextIsSystemAdmin || roleCheck === true;
+  const checkingRole = authLoading || (roleCheck === null && !contextIsSystemAdmin);
 
-  const fetchData = async () => {
+  // Confere o papel na tabela system_admins (RLS deixa o próprio usuário
+  // ler a sua linha). Tabela ausente/erro = sem papel, sem fingir acesso.
+  useEffect(() => {
+    if (authLoading) return;
+    if (contextIsSystemAdmin) {
+      setRoleCheck(true);
+      return;
+    }
+    if (!user?.id) {
+      setRoleCheck(false);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const { data, error } = await db
+        .from('system_admins')
+        .select('user_id')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (!cancelled) setRoleCheck(!error && !!data);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, contextIsSystemAdmin, user?.id]);
+
+  const fetchData = useCallback(async () => {
     setIsLoading(true);
-    try {
-      // Fetch subscribers
-      const { data: subs, error: subsError } = await (supabase
-        .from('v_subscriptions_panel' as any)
-        .select('id, email, name, subscription_status, subscription_plan, subscription_start_date, subscription_expiration_date, is_system_admin')
-        .order('created_at', { ascending: false }) as any);
-
-      if (subsError) throw subsError;
-      setSubscribers(subs || []);
-
-      // Fetch webhook requests
-      const { data: requests, error: reqError } = await (supabase
-        .from('v_webhook_requests' as any)
-        .select('id, created_at, status_code, reason, raw_body')
+    // Cada aba busca separada: RLS bloqueando webhook não derruba a
+    // lista de assinantes, e o erro aparece na aba certa.
+    const [accountsRes, subsRes, adminsRes, requestsRes, eventsRes] = await Promise.all([
+      db.from('accounts')
+        .select('id, owner_id, owner_email, business_name, niche, created_at')
+        .order('created_at', { ascending: false }),
+      db.from('subscriptions')
+        .select('id, account_id, plan, status, started_at, current_period_end, created_at')
+        .order('created_at', { ascending: false }),
+      db.from('system_admins').select('user_id'),
+      db.from('webhook_requests')
+        .select('id, created_at, status_code, reason')
         .order('created_at', { ascending: false })
-        .limit(20) as any);
-
-      if (reqError) throw reqError;
-      setWebhookRequests(requests || []);
-
-      // Fetch webhook events
-      const { data: events, error: eventsError } = await (supabase
-        .from('v_webhook_events' as any)
-        .select('id, created_at, email, raw_event, normalized_event, normalized_plan, subscription_status_applied, success, error_message')
+        .limit(20),
+      db.from('webhook_events')
+        .select('id, created_at, email, event_type, plan, status_applied, success, error_message, processed')
         .order('created_at', { ascending: false })
-        .limit(20) as any);
+        .limit(20),
+    ]);
 
-      if (eventsError) throw eventsError;
-      setWebhookEvents(events || []);
-
-    } catch (err) {
-      console.error('Error fetching data:', err);
-      toast({
-        title: 'Erro ao carregar dados',
-        description: err instanceof Error ? err.message : 'Erro desconhecido',
-        variant: 'destructive',
+    if (accountsRes.error) {
+      setSubscribers({ rows: [], error: errorMessage(accountsRes.error) });
+    } else {
+      const adminIds = new Set<string>((adminsRes.data ?? []).map((a: any) => a.user_id));
+      // Assinatura mais recente por conta (lista já vem da mais nova).
+      const latestByAccount = new Map<string, SubscriptionRow>();
+      for (const sub of (subsRes.data ?? []) as SubscriptionRow[]) {
+        if (!latestByAccount.has(sub.account_id)) latestByAccount.set(sub.account_id, sub);
+      }
+      const rows: Subscriber[] = ((accountsRes.data ?? []) as AccountRow[]).map((account) => {
+        const sub = latestByAccount.get(account.id);
+        return {
+          accountId: account.id,
+          email: account.owner_email ?? '—',
+          name: account.business_name,
+          isSystemAdmin: adminIds.has(account.owner_id),
+          plan: sub?.plan ?? null,
+          status: sub?.status ?? 'sem_assinatura',
+          startDate: sub?.started_at ?? sub?.created_at ?? null,
+          expirationDate: sub?.current_period_end ?? null,
+        };
       });
-    } finally {
-      setIsLoading(false);
+      setSubscribers({
+        rows,
+        error: subsRes.error
+          ? `Contas carregadas, mas as assinaturas falharam: ${errorMessage(subsRes.error)}`
+          : null,
+      });
     }
-  };
 
-  // Only fetch when system admin
+    setWebhookRequests(
+      requestsRes.error
+        ? { rows: [], error: errorMessage(requestsRes.error) }
+        : { rows: requestsRes.data ?? [], error: null },
+    );
+    setWebhookEvents(
+      eventsRes.error
+        ? { rows: [], error: errorMessage(eventsRes.error) }
+        : { rows: eventsRes.data ?? [], error: null },
+    );
+    setIsLoading(false);
+  }, []);
+
   useEffect(() => {
-    if (!authLoading && isSystemAdmin) {
+    if (!checkingRole && isSystemAdmin) {
       fetchData();
     }
-  }, [authLoading, isSystemAdmin]);
+  }, [checkingRole, isSystemAdmin, fetchData]);
 
-  // Show loading while checking auth
-  if (authLoading) {
+  if (checkingRole) {
     return (
       <AppLayout>
         <div className="flex items-center justify-center min-h-[50vh]">
@@ -130,7 +224,6 @@ export default function AdminSubscriptions() {
     );
   }
 
-  // Show access denied for non-system-admins
   if (!isSystemAdmin) {
     return (
       <AppLayout>
@@ -155,12 +248,17 @@ export default function AdminSubscriptions() {
 
     setIsSimulating(true);
     try {
+      // A simulação roda na função de servidor (kiwify-webhook), que é
+      // quem tem service_role e valida que o chamador é super admin
+      // pelo JWT. NENHUM token vai daqui: token de webhook no client
+      // seria segredo vazado. Sem a função publicada, o erro aparece
+      // como ele é — nada de sucesso fingido.
       const { data, error } = await supabase.functions.invoke('kiwify-webhook', {
         body: {
+          simulation: true,
           email: simEmail,
-          evento: simEvent,
-          produto: simProduct,
-          token: 'SIMULATION_FROM_ADMIN', // Will be validated by the function
+          event: simEvent,
+          plan: simProduct,
         },
       });
 
@@ -171,13 +269,15 @@ export default function AdminSubscriptions() {
         description: `Resultado: ${data?.message || 'Processado'}`,
       });
 
-      // Refresh data
       await fetchData();
     } catch (err) {
       console.error('Simulation error:', err);
       toast({
-        title: 'Erro na simulação',
-        description: err instanceof Error ? err.message : 'Erro desconhecido',
+        title: 'Simulação não executada',
+        description:
+          'A função de servidor do webhook ainda não respondeu. ' +
+          'Ela precisa ser publicada no Supabase antes de simular. ' +
+          `Detalhe: ${errorMessage(err)}`,
         variant: 'destructive',
       });
     } finally {
@@ -185,28 +285,47 @@ export default function AdminSubscriptions() {
     }
   };
 
-  const getStatusBadge = (status: string) => {
+  const getStatusBadge = (status: string | null) => {
     const variants: Record<string, { variant: 'default' | 'secondary' | 'destructive' | 'outline'; label: string }> = {
+      ativa: { variant: 'default', label: 'Ativo' },
       ativo: { variant: 'default', label: 'Ativo' },
       active: { variant: 'default', label: 'Ativo' },
+      trial: { variant: 'secondary', label: 'trial' },
       pendente: { variant: 'secondary', label: 'Pendente' },
+      vencida: { variant: 'destructive', label: 'Vencida' },
       em_atraso: { variant: 'destructive', label: 'Em Atraso' },
+      cancelada: { variant: 'outline', label: 'Cancelado' },
       cancelado: { variant: 'outline', label: 'Cancelado' },
       expirado: { variant: 'outline', label: 'Expirado' },
-      inactive: { variant: 'outline', label: 'Inativo' },
+      sem_assinatura: { variant: 'outline', label: 'Sem assinatura' },
+      none: { variant: 'outline', label: 'none' },
     };
-    const config = variants[status] || { variant: 'outline', label: status };
+    const config = variants[status ?? 'none'] || { variant: 'outline' as const, label: status ?? '-' };
     return <Badge variant={config.variant}>{config.label}</Badge>;
   };
 
   const formatDate = (dateStr: string | null) => {
     if (!dateStr) return '-';
-    return new Date(dateStr).toLocaleDateString('pt-BR');
+    // Datas de período vêm como yyyy-MM-dd: meio-dia evita virar o dia
+    // anterior no fuso de São Paulo.
+    const date = dateStr.length === 10 ? new Date(`${dateStr}T12:00:00`) : new Date(dateStr);
+    return date.toLocaleDateString('pt-BR');
   };
 
   const formatTimeAgo = (dateStr: string) => {
     return formatDistanceToNow(new Date(dateStr), { addSuffix: true, locale: ptBR });
   };
+
+  const blockedNotice = (error: string) => (
+    <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm">
+      <p className="font-medium text-destructive">Não foi possível ler estes dados.</p>
+      <p className="text-muted-foreground mt-1">
+        No banco novo, webhook só é lido por super admin depois de aplicar o
+        SCHEMA-ADMIN.sql. Se ele já foi aplicado, confira as policies.
+      </p>
+      <p className="text-muted-foreground mt-1 font-mono text-xs">{error}</p>
+    </div>
+  );
 
   return (
     <AppLayout>
@@ -253,53 +372,62 @@ export default function AdminSubscriptions() {
               <CardHeader>
                 <CardTitle>Lista de Assinantes</CardTitle>
                 <CardDescription>
-                  Todos os usuários e seus status de assinatura
+                  Todas as contas e seus status de assinatura
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Email</TableHead>
-                      <TableHead>Nome</TableHead>
-                      <TableHead>Tipo</TableHead>
-                      <TableHead>Plano</TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead>Início</TableHead>
-                      <TableHead>Expira</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {subscribers.map((sub) => (
-                      <TableRow key={sub.id}>
-                        <TableCell className="font-mono text-sm">{sub.email}</TableCell>
-                        <TableCell>{sub.name}</TableCell>
-                        <TableCell>
-                          {sub.is_system_admin ? (
-                            <Badge className="bg-amber-500/10 text-amber-600 border-amber-500/20">Owner</Badge>
-                          ) : (
-                            <Badge variant="outline">Usuário</Badge>
-                          )}
-                        </TableCell>
-                        <TableCell>
-                          {sub.subscription_plan ? (
-                            <Badge variant="secondary">{sub.subscription_plan}</Badge>
-                          ) : '-'}
-                        </TableCell>
-                        <TableCell>{getStatusBadge(sub.subscription_status || 'inactive')}</TableCell>
-                        <TableCell>{formatDate(sub.subscription_start_date)}</TableCell>
-                        <TableCell>{formatDate(sub.subscription_expiration_date)}</TableCell>
-                      </TableRow>
-                    ))}
-                    {subscribers.length === 0 && (
-                      <TableRow>
-                        <TableCell colSpan={7} className="text-center text-muted-foreground">
-                          Nenhum assinante encontrado
-                        </TableCell>
-                      </TableRow>
+                {subscribers.error && subscribers.rows.length === 0 ? (
+                  blockedNotice(subscribers.error)
+                ) : (
+                  <>
+                    {subscribers.error && (
+                      <p className="text-sm text-destructive mb-4">{subscribers.error}</p>
                     )}
-                  </TableBody>
-                </Table>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Email</TableHead>
+                          <TableHead>Nome</TableHead>
+                          <TableHead>Tipo</TableHead>
+                          <TableHead>Plano</TableHead>
+                          <TableHead>Status</TableHead>
+                          <TableHead>Início</TableHead>
+                          <TableHead>Expira</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {subscribers.rows.map((sub) => (
+                          <TableRow key={sub.accountId}>
+                            <TableCell className="font-mono text-sm">{sub.email}</TableCell>
+                            <TableCell>{sub.name}</TableCell>
+                            <TableCell>
+                              {sub.isSystemAdmin ? (
+                                <Badge className="bg-amber-500/10 text-amber-600 border-amber-500/20">Owner</Badge>
+                              ) : (
+                                <Badge variant="outline">Usuário</Badge>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              {sub.plan ? (
+                                <Badge variant="secondary">{sub.plan}</Badge>
+                              ) : '-'}
+                            </TableCell>
+                            <TableCell>{getStatusBadge(sub.status)}</TableCell>
+                            <TableCell>{formatDate(sub.startDate)}</TableCell>
+                            <TableCell>{formatDate(sub.expirationDate)}</TableCell>
+                          </TableRow>
+                        ))}
+                        {subscribers.rows.length === 0 && (
+                          <TableRow>
+                            <TableCell colSpan={7} className="text-center text-muted-foreground">
+                              Nenhum assinante encontrado
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </TableBody>
+                    </Table>
+                  </>
+                )}
               </CardContent>
             </Card>
           </TabsContent>
@@ -314,37 +442,41 @@ export default function AdminSubscriptions() {
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Data</TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead>Motivo</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {webhookRequests.map((req) => (
-                      <TableRow key={req.id}>
-                        <TableCell className="text-sm">{formatTimeAgo(req.created_at)}</TableCell>
-                        <TableCell>
-                          <Badge variant={req.status_code < 400 ? 'default' : 'destructive'}>
-                            {req.status_code}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="text-sm text-muted-foreground max-w-md truncate">
-                          {req.reason || '-'}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                    {webhookRequests.length === 0 && (
+                {webhookRequests.error ? (
+                  blockedNotice(webhookRequests.error)
+                ) : (
+                  <Table>
+                    <TableHeader>
                       <TableRow>
-                        <TableCell colSpan={3} className="text-center text-muted-foreground">
-                          Nenhuma requisição registrada
-                        </TableCell>
+                        <TableHead>Data</TableHead>
+                        <TableHead>Status</TableHead>
+                        <TableHead>Motivo</TableHead>
                       </TableRow>
-                    )}
-                  </TableBody>
-                </Table>
+                    </TableHeader>
+                    <TableBody>
+                      {webhookRequests.rows.map((req) => (
+                        <TableRow key={req.id}>
+                          <TableCell className="text-sm">{formatTimeAgo(req.created_at)}</TableCell>
+                          <TableCell>
+                            <Badge variant={req.status_code < 400 ? 'default' : 'destructive'}>
+                              {req.status_code}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="text-sm text-muted-foreground max-w-md truncate">
+                            {req.reason || '-'}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                      {webhookRequests.rows.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={3} className="text-center text-muted-foreground">
+                            Nenhuma requisição registrada
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                )}
               </CardContent>
             </Card>
           </TabsContent>
@@ -359,49 +491,53 @@ export default function AdminSubscriptions() {
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Data</TableHead>
-                      <TableHead>Email</TableHead>
-                      <TableHead>Evento</TableHead>
-                      <TableHead>Plano</TableHead>
-                      <TableHead>Status Aplicado</TableHead>
-                      <TableHead>Resultado</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {webhookEvents.map((event) => (
-                      <TableRow key={event.id}>
-                        <TableCell className="text-sm">{formatTimeAgo(event.created_at)}</TableCell>
-                        <TableCell className="font-mono text-sm">{event.email}</TableCell>
-                        <TableCell className="text-sm">{event.raw_event}</TableCell>
-                        <TableCell>
-                          {event.normalized_plan && (
-                            <Badge variant="secondary">{event.normalized_plan}</Badge>
-                          )}
-                        </TableCell>
-                        <TableCell>{getStatusBadge(event.subscription_status_applied)}</TableCell>
-                        <TableCell>
-                          {event.success ? (
-                            <Badge variant="default">Sucesso</Badge>
-                          ) : (
-                            <Badge variant="destructive" title={event.error_message || ''}>
-                              Erro
-                            </Badge>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                    {webhookEvents.length === 0 && (
+                {webhookEvents.error ? (
+                  blockedNotice(webhookEvents.error)
+                ) : (
+                  <Table>
+                    <TableHeader>
                       <TableRow>
-                        <TableCell colSpan={6} className="text-center text-muted-foreground">
-                          Nenhum evento processado
-                        </TableCell>
+                        <TableHead>Data</TableHead>
+                        <TableHead>Email</TableHead>
+                        <TableHead>Evento</TableHead>
+                        <TableHead>Plano</TableHead>
+                        <TableHead>Status Aplicado</TableHead>
+                        <TableHead>Resultado</TableHead>
                       </TableRow>
-                    )}
-                  </TableBody>
-                </Table>
+                    </TableHeader>
+                    <TableBody>
+                      {webhookEvents.rows.map((event) => (
+                        <TableRow key={event.id}>
+                          <TableCell className="text-sm">{formatTimeAgo(event.created_at)}</TableCell>
+                          <TableCell className="font-mono text-sm">{event.email || '-'}</TableCell>
+                          <TableCell className="text-sm">{event.event_type || '-'}</TableCell>
+                          <TableCell>
+                            {event.plan && (
+                              <Badge variant="secondary">{event.plan}</Badge>
+                            )}
+                          </TableCell>
+                          <TableCell>{getStatusBadge(event.status_applied)}</TableCell>
+                          <TableCell>
+                            {event.success ? (
+                              <Badge variant="default">Sucesso</Badge>
+                            ) : (
+                              <Badge variant="destructive" title={event.error_message || ''}>
+                                Erro
+                              </Badge>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                      {webhookEvents.rows.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={6} className="text-center text-muted-foreground">
+                            Nenhum evento processado
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                )}
               </CardContent>
             </Card>
           </TabsContent>
@@ -433,13 +569,13 @@ export default function AdminSubscriptions() {
                         <SelectValue placeholder="Selecione o evento" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="compra aprovada">Compra Aprovada</SelectItem>
-                        <SelectItem value="assinatura renovada">Assinatura Renovada</SelectItem>
-                        <SelectItem value="pagamento aprovado">Pagamento Aprovado</SelectItem>
-                        <SelectItem value="assinatura cancelada">Assinatura Cancelada</SelectItem>
+                        <SelectItem value="order_approved">Compra Aprovada</SelectItem>
+                        <SelectItem value="subscription_renewed">Assinatura Renovada</SelectItem>
+                        <SelectItem value="payment_approved">Pagamento Aprovado</SelectItem>
+                        <SelectItem value="subscription_canceled">Assinatura Cancelada</SelectItem>
                         <SelectItem value="chargeback">Chargeback</SelectItem>
-                        <SelectItem value="assinatura atrasada">Assinatura Atrasada</SelectItem>
-                        <SelectItem value="pix gerado">PIX Gerado</SelectItem>
+                        <SelectItem value="subscription_late">Assinatura Atrasada</SelectItem>
+                        <SelectItem value="billet_created">Boleto/PIX Gerado</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -450,9 +586,9 @@ export default function AdminSubscriptions() {
                         <SelectValue placeholder="Selecione o plano" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="Plano Mensal">Plano Mensal</SelectItem>
-                        <SelectItem value="Plano Semestral">Plano Semestral</SelectItem>
-                        <SelectItem value="Plano Anual">Plano Anual</SelectItem>
+                        <SelectItem value="mensal">Plano Mensal</SelectItem>
+                        <SelectItem value="semestral">Plano Semestral</SelectItem>
+                        <SelectItem value="anual">Plano Anual</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -461,6 +597,10 @@ export default function AdminSubscriptions() {
                   <Send className="h-4 w-4 mr-2" />
                   {isSimulating ? 'Simulando...' : 'Simular Webhook'}
                 </Button>
+                <p className="text-xs text-muted-foreground">
+                  A simulação roda na função de servidor do webhook e só funciona
+                  depois que ela for publicada. Nenhum token é enviado pelo navegador.
+                </p>
               </CardContent>
             </Card>
           </TabsContent>
