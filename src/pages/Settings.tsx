@@ -20,7 +20,7 @@
 // - Exportar resumo: CSV do mês gerado no navegador a partir do
 //   relatorio do motor (competência, caixa e aberto), sem servidor.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import AppLayout from '@/components/AppLayout';
@@ -50,6 +50,9 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
+import { enviarAvatar, iniciaisDoNome, removerAvatar } from '@/lib/perfil/avatar';
+import { Camera, Trash2 } from 'lucide-react';
 
 // Tabelas do banco novo fora de integrations/supabase/types.ts (banco
 // antigo). Regerar os tipos do projeto caixacertus-novo e remover o cast.
@@ -73,7 +76,7 @@ const PLAN_LABEL: Record<string, string> = {
 const STOCK_PREF_KEY = 'caixacertus-stock-enabled';
 
 export default function Settings() {
-  const { user, logout, isAdmin, isSystemAdmin, isLoading } = useAuth();
+  const { user, logout, isAdmin, canManageTeam, isSystemAdmin, isLoading, refreshUser } = useAuth();
   const navigate = useNavigate();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -92,13 +95,48 @@ export default function Settings() {
   const [prolaborePercent, setProlaborePercent] = useState('40');
   const [goalInput, setGoalInput] = useState('');
   const [saving, setSaving] = useState<string | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
 
-  useEffect(() => {
-    if (!isLoading && !isAdmin) {
-      navigate('/dashboard');
+  const handleAvatarFile = async (file: File | undefined) => {
+    if (!file || !user) return;
+    setAvatarBusy(true);
+    try {
+      await enviarAvatar(user.id, file);
+      await refreshUser();
+      toast({ title: 'Foto atualizada' });
+    } catch (err) {
+      toast({
+        title: 'Erro ao enviar foto',
+        description: err instanceof Error ? err.message : 'Erro desconhecido',
+        variant: 'destructive',
+      });
+    } finally {
+      setAvatarBusy(false);
+      if (avatarInputRef.current) avatarInputRef.current.value = '';
     }
-  }, [isAdmin, isLoading, navigate]);
+  };
 
+  const handleRemoveAvatar = async () => {
+    if (!user) return;
+    setAvatarBusy(true);
+    try {
+      await removerAvatar(user.id);
+      await refreshUser();
+      toast({ title: 'Foto removida' });
+    } catch (err) {
+      toast({
+        title: 'Erro ao remover foto',
+        description: err instanceof Error ? err.message : 'Erro desconhecido',
+        variant: 'destructive',
+      });
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  // Perfil é de todo mundo (dono, colaborador, super admin). Plano,
+  // empresa, meta e equipe só aparecem para dono/admin (isAdmin).
   useEffect(() => {
     if (user) {
       setProfileName(user.name ?? '');
@@ -269,10 +307,6 @@ export default function Settings() {
     );
   }
 
-  if (!isAdmin) {
-    return null;
-  }
-
   // Uso do sistema, da mesma fonte das outras telas.
   const totalEntries = raw.lancamentos.filter((e) => !e.cancelled).length;
   const totalClients = raw.clientes.length;
@@ -357,8 +391,8 @@ export default function Settings() {
           <h1 className="text-xl font-bold text-foreground">Configurações</h1>
         </div>
 
-        {/* Plano Atual */}
-        <div className={sectionCard}>
+        {/* Plano Atual (dono/admin) */}
+        {isAdmin && (<div className={sectionCard}>
           <div className="flex items-center justify-between p-4 border-b border-border">
             <div className="flex items-center gap-3">
               <div className={iconBox}>
@@ -388,7 +422,7 @@ export default function Settings() {
               <ChevronRight size={18} />
             </Button>
           </div>
-        </div>
+        </div>)}
 
         {/* Meu Perfil */}
         <div className={sectionCard}>
@@ -402,7 +436,42 @@ export default function Settings() {
             </div>
           </div>
           <div className="p-4 space-y-4">
-            {/* TODO(perfil): foto depende de storage no banco novo. */}
+            <div className="flex items-center gap-4">
+              <Avatar className="h-20 w-20 ring-2 ring-border ring-offset-2 ring-offset-background">
+                {user?.avatarUrl ? <AvatarImage src={user.avatarUrl} alt={user.name} /> : null}
+                <AvatarFallback className="bg-primary/20 text-primary font-semibold text-xl">
+                  {iniciaisDoNome(user?.name, user?.email)}
+                </AvatarFallback>
+              </Avatar>
+              <div className="space-y-2">
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  className="hidden"
+                  onChange={(e) => handleAvatarFile(e.target.files?.[0])}
+                />
+                <div className="flex gap-2">
+                  <Button
+                    type="button" variant="outline" size="sm" disabled={avatarBusy}
+                    onClick={() => avatarInputRef.current?.click()}
+                  >
+                    {avatarBusy ? <Loader2 size={14} className="animate-spin mr-1" /> : <Camera size={14} className="mr-1" />}
+                    {user?.avatarUrl ? 'Trocar foto' : 'Enviar foto'}
+                  </Button>
+                  {user?.avatarUrl && (
+                    <Button
+                      type="button" variant="outline" size="sm" disabled={avatarBusy}
+                      className="text-destructive hover:text-destructive"
+                      onClick={handleRemoveAvatar}
+                    >
+                      <Trash2 size={14} className="mr-1" /> Remover
+                    </Button>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">JPG, PNG, WebP ou GIF, até 2 MB. Aparece no topo do sistema.</p>
+              </div>
+            </div>
             <div className="space-y-2">
               <label className="text-sm font-medium">Nome *</label>
               <Input value={profileName} onChange={(e) => setProfileName(e.target.value)} />
@@ -427,8 +496,8 @@ export default function Settings() {
           </div>
         </div>
 
-        {/* Dados da empresa */}
-        <div className={sectionCard}>
+        {/* Dados da empresa (dono/admin) */}
+        {isAdmin && (<div className={sectionCard}>
           <div className={sectionHeader}>
             <div className={iconBox}>
               <Building2 size={20} />
@@ -475,7 +544,7 @@ export default function Settings() {
               </Button>
             </div>
           </div>
-        </div>
+        </div>)}
 
         {/* Uso do sistema */}
         <div className={sectionCard}>
@@ -518,8 +587,8 @@ export default function Settings() {
         </div>
 
         <div className="space-y-2">
-          {/* Meta mensal */}
-          <div className="p-4 bg-card rounded-xl border border-border">
+          {/* Meta mensal (dono/admin) */}
+          {isAdmin && (<div className="p-4 bg-card rounded-xl border border-border">
             <div className="flex items-center gap-3 mb-3">
               <div className="w-10 h-10 rounded-lg bg-secondary flex items-center justify-center text-muted-foreground">
                 <Target size={20} />
@@ -544,7 +613,7 @@ export default function Settings() {
                 {saving === 'meta' ? 'Salvando…' : 'Salvar'}
               </Button>
             </div>
-          </div>
+          </div>)}
 
           {/* Assinaturas (super admin) */}
           {isSystemAdmin && (
@@ -576,14 +645,14 @@ export default function Settings() {
               </div>
               <div>
                 <p className="font-medium text-foreground">Equipe</p>
-                <p className="text-sm text-muted-foreground">Gerenciar operadores</p>
+                <p className="text-sm text-muted-foreground">{canManageTeam ? 'Convidar e definir acessos' : 'Ver seu acesso na equipe'}</p>
               </div>
             </div>
             <ChevronRight size={20} className="text-muted-foreground" />
           </div>
 
-          {/* Controle de estoque */}
-          <div className="flex items-center justify-between p-4 bg-card rounded-xl border border-border">
+          {/* Controle de estoque (dono/admin) */}
+          {isAdmin && (<div className="flex items-center justify-between p-4 bg-card rounded-xl border border-border">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-lg bg-secondary flex items-center justify-center text-muted-foreground">
                 <Package size={20} />
@@ -596,10 +665,10 @@ export default function Settings() {
               </div>
             </div>
             <Switch checked={stockEnabled} onCheckedChange={toggleStock} />
-          </div>
+          </div>)}
 
-          {/* Exportar */}
-          <div
+          {/* Exportar (dono/admin) */}
+          {isAdmin && (<div
             onClick={exportSummaryCsv}
             className="flex items-center justify-between p-4 bg-card rounded-xl border border-border cursor-pointer hover:border-primary/30 transition-colors"
           >
@@ -613,7 +682,7 @@ export default function Settings() {
               </div>
             </div>
             <ChevronRight size={20} className="text-muted-foreground" />
-          </div>
+          </div>)}
         </div>
 
         <button
