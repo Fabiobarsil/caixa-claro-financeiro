@@ -4,6 +4,7 @@ import { Plus } from 'lucide-react';
 import BottomNav from './BottomNav';
 import AppSidebar from './AppSidebar';
 import GlobalHeader from './GlobalHeader';
+import ExpirationBanner from './subscription/ExpirationBanner';
 import TrustFooter from './TrustFooter';
 import PageTransition from './ui/PageTransition';
 
@@ -31,6 +32,7 @@ export default function AppLayout({
       <div className="flex-1 flex flex-col min-h-screen">
         {/* Global Header */}
         {showHeader && <GlobalHeader />}
+        <ExpirationBanner />
         
         {/* Page Content with transition */}
         <main className="flex-1 page-container lg:pb-6">
