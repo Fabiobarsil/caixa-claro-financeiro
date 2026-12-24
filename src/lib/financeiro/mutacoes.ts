@@ -108,6 +108,11 @@ export interface CriarLancamentoInput {
   description?: string;
   totalCents: number;
   costCents?: number;
+  // Comissão manual da venda (Fabio, 24/12/2026): varia por empresa/
+  // venda, preenchida à mão. commissionCents (R$) vence o percentual;
+  // só percentual -> app calcula; nenhum -> sem comissão. Só venda.
+  commissionPercent?: number | null;
+  commissionCents?: number | null;
   date: string; // yyyy-MM-dd (competência)
   installments?: number;
   firstDueDate: string;
@@ -121,6 +126,8 @@ export async function criarLancamentoParcelado(accountId: string, input: CriarLa
     account_id: accountId, kind: input.kind, client_id: input.clientId ?? null,
     description: input.description ?? null, total_cents: input.totalCents,
     cost_cents: input.costCents ?? 0, date: input.date,
+    commission_percent: input.kind === 'venda' ? input.commissionPercent ?? null : null,
+    commission_cents: input.kind === 'venda' ? input.commissionCents ?? null : null,
   }).select().single();
   if (error) fail(error);
 
@@ -142,6 +149,19 @@ export async function criarLancamentoParcelado(accountId: string, input: CriarLa
     fail(schedError);
   }
   return { entry, schedules: inserted };
+}
+
+/** Editar a comissão manual de uma venda já lançada (R$ vence %). */
+export async function atualizarComissaoLancamento(entryId: string, input: {
+  commissionPercent?: number | null;
+  commissionCents?: number | null;
+}) {
+  const { data, error } = await db.from('entries').update({
+    commission_percent: input.commissionPercent ?? null,
+    commission_cents: input.commissionCents ?? null,
+  }).eq('id', entryId).eq('kind', 'venda').select().single();
+  if (error) fail(error);
+  return data;
 }
 
 /** Cancelar lançamento: marca cancelled (entry + parcelas), não apaga. */

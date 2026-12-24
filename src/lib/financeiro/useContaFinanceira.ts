@@ -18,6 +18,8 @@ import { useAuth } from '@/contexts/AuthContext';
 import {
   centsToReais,
   clientTotals,
+  commissionCentsOf,
+  commissionReport,
   closingForecast,
   formatBRL,
   periodReport,
@@ -56,6 +58,8 @@ export interface EntryRow {
   kind: 'venda' | 'compra' | 'despesa';
   client_id: string | null; description: string | null;
   total_cents: number; cost_cents: number;
+  // Comissão manual da venda (24/12/2026); null = não informada.
+  commission_percent: number | null; commission_cents: number | null;
   date: string; cancelled: boolean; created_at: string;
 }
 export interface ScheduleRow {
@@ -203,6 +207,8 @@ export function useContaFinanceira(month?: string) {
     const saleLike = (e: EntryRow) => ({
       id: e.id, clientId: e.client_id, totalCents: Number(e.total_cents),
       costCents: Number(e.cost_cents), date: e.date, cancelled: e.cancelled,
+      commissionPercent: e.commission_percent != null ? Number(e.commission_percent) : null,
+      commissionCents: e.commission_cents != null ? Number(e.commission_cents) : null,
     });
 
     // Relatório do mês + acumulado aberto (vencido NUNCA some em mês zerado)
@@ -220,13 +226,37 @@ export function useContaFinanceira(month?: string) {
       payableSchedules, expensePayments: pagamentosDespesa,
       monthStart, monthEnd, today,
     });
-    const prolabore = safeProlabore({
+    const prolaboreBase = safeProlabore({
       cashInCents: relatorio.caixa.receivedCents,
       cashOutCents: relatorio.caixa.paidCents,
       withdrawalsCents: relatorio.caixa.withdrawnCents,
       payableSchedules, expensePayments: pagamentosDespesa, today,
       percent: raw.conta?.prolabore_percent ?? 40,
     });
+    // Comissão manual (24/12/2026): sobre o RECEBIDO, proporcional ao
+    // pago — nunca sobre o vendido, para não inflar o pró-labore.
+    // Inclui a receber (parcelas abertas) e a sobra prevista do mês:
+    // comissão total do período − contas do período.
+    const comissao = commissionReport({
+      sales: vendas.map(saleLike),
+      receivableSchedules, payments: recebimentos,
+      payableSchedules, expensePayments: pagamentosDespesa,
+      start: monthStart, end: monthEnd,
+    });
+    // Quando existe comissão informada, o sugerido não passa da
+    // comissão já recebida no mês (o ganho real dela): tirar além
+    // disso é tirar do dinheiro das contas/produtos. Sem comissão
+    // informada, comportamento anterior intacto.
+    const prolabore = comissao.hasCommission
+      ? {
+          ...prolaboreBase,
+          suggestedCents: Math.min(
+            prolaboreBase.suggestedCents,
+            Math.max(0, comissao.receivedCents - relatorio.caixa.withdrawnCents),
+          ),
+          commissionCapped: true,
+        }
+      : { ...prolaboreBase, commissionCapped: false };
     const conferencia = reconcile({
       openingBalanceCents: Number(raw.conta?.opening_balance_cents ?? 0),
       movements: [
@@ -282,6 +312,8 @@ export function useContaFinanceira(month?: string) {
           qtd_parcelas_pagas: doEntry.filter((p) => p.status === 'paga').length,
           qtd_parcelas_pendentes: abertas.length,
           status_geral: statusGeral,
+          commission_percent: entry.commission_percent,
+          commission_cents: entry.kind === 'venda' ? commissionCentsOf(saleLike(entry)) : 0,
           parcelas: doEntry,
         };
       });
@@ -343,12 +375,16 @@ export function useContaFinanceira(month?: string) {
       globalPendingCents: relatorio.aberto.receivable.totalCents,
       globalOverdueCents: relatorio.aberto.receivable.overdueCents,
       forecastCents: previsao.forecastCents,
+      commissionReceivedCents: comissao.receivedCents,
+      commissionOpenCents: comissao.openCents,
+      commissionDueInPeriodCents: comissao.dueInPeriodCents,
+      commissionForecastLeftoverCents: comissao.forecastLeftoverCents,
     };
 
     return {
       raw, today, monthStart, monthEnd,
       precisaCriarConta: !raw.conta,
-      relatorio, previsao, prolabore, conferencia,
+      relatorio, previsao, prolabore, conferencia, comissao,
       dashboardCents, lancamentosConsolidados, cobrancas,
       clientesComStats, parcelasReceber, parcelasPagar,
       // ---- Compatibilidade em reais (interfaces atuais das telas) ----

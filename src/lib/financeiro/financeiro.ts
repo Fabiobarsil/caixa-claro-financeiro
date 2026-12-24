@@ -42,6 +42,9 @@ export interface SaleLike {
   costCents?: number;
   date: string;
   cancelled?: boolean;
+  // Comissão manual da venda (24/12/2026): R$ manual vence o %.
+  commissionPercent?: number | null;
+  commissionCents?: number | null;
 }
 
 export type ScheduleStatus = 'em_aberto' | 'parcial' | 'paga' | 'cancelada';
@@ -418,3 +421,180 @@ export function closingForecast({
     forecastCents: receivedCents + receivableDueCents - paidCents - payableDueCents,
   };
 }
+
+// ---------------------------------------------------------------------
+// Comissão manual por venda (Fabio, 24/12/2026)
+// ---------------------------------------------------------------------
+// A comissão varia por empresa e por venda: é preenchida À MÃO no
+// lançamento, nunca presumida de um percentual fixo da conta.
+//   commissionCents (R$ manual) preenchido -> vence sempre.
+//   só commissionPercent (%) preenchido    -> app calcula sobre o total.
+//   nenhum dos dois                        -> sem comissão (0).
+//
+// REGRA DE LEITURA (relatório/dashboard/pró-labore): comissão conta
+// sobre o RECEBIDO, proporcional ao que o cliente já pagou — nunca
+// sobre o vendido. Venda parcelada de R$ 400 com comissão de R$ 120 e
+// 1ª parcela de R$ 100 paga = R$ 30 de comissão recebida, não R$ 120.
+// Assim a comissão não infla o pró-labore com dinheiro que ainda não
+// entrou. Estorno reduz a comissão recebida na mesma proporção.
+
+export interface CommissionFields {
+  commissionPercent?: number | null;
+  commissionCents?: number | null;
+}
+
+/** Comissão total da venda em centavos (manual em R$ vence o %). */
+export function commissionCentsOf(
+  sale: Pick<SaleLike, 'totalCents'> & CommissionFields,
+): number {
+  if (sale.commissionCents !== null && sale.commissionCents !== undefined) {
+    return Math.max(0, Math.round(sale.commissionCents));
+  }
+  if (sale.commissionPercent !== null && sale.commissionPercent !== undefined) {
+    return Math.max(0, Math.round((sale.totalCents * sale.commissionPercent) / 100));
+  }
+  return 0;
+}
+
+/** A venda tem comissão informada (manual em R$ ou em %)? */
+export function hasCommission(sale: CommissionFields): boolean {
+  return sale.commissionCents != null || sale.commissionPercent != null;
+}
+
+export interface CommissionItem {
+  saleId: string;
+  clientId: string | null;
+  date: string;
+  totalCents: number;
+  /** Comissão total da venda (manual vence %). */
+  commissionCents: number;
+  /** Quanto da venda já foi pago pelo cliente (alocações, com estorno). */
+  paidCents: number;
+  /** Comissão proporcional ao pago acumulado (todas as datas). */
+  receivedCents: number;
+  /** Comissão proporcional ao pago DENTRO do período. */
+  receivedInPeriodCents: number;
+  /** Comissão ainda a receber (total − recebido acumulado). */
+  openCents: number;
+}
+
+/**
+ * Comissão do período, proporcional ao recebido.
+ * Arredondamento cumulativo por venda: recebido = round(comissão ×
+ * pagoAcumulado / total). Quando a venda quita, a soma fecha EXATA na
+ * comissão total (sem sobrar/faltar centavo entre meses).
+ */
+export function commissionReport({
+  sales = [], receivableSchedules = [], payments = [],
+  payableSchedules = [], expensePayments = [], start, end,
+}: {
+  sales?: Array<SaleLike & CommissionFields>;
+  receivableSchedules?: Schedule[];
+  payments?: Payment[];
+  payableSchedules?: Schedule[];
+  expensePayments?: Payment[];
+  start?: string;
+  end?: string;
+}) {
+  const scheduleSale = new Map(receivableSchedules.map((s) => [s.id, s.saleId]));
+
+  // Pago acumulado por venda: até o fim do período e antes do período.
+  const paidUntil = (limit?: string, exclusive = false) => {
+    const bySale = new Map<string, number>();
+    for (const payment of payments) {
+      if (limit && (exclusive ? payment.date >= limit : payment.date > limit)) continue;
+      for (const alloc of payment.allocations || []) {
+        const saleId = scheduleSale.get(alloc.scheduleId);
+        if (!saleId) continue;
+        bySale.set(saleId, (bySale.get(saleId) ?? 0) + alloc.amountCents);
+      }
+    }
+    return bySale;
+  };
+  const paidAll = paidUntil();
+  const paidUntilEnd = paidUntil(end);
+  const paidBeforeStart = paidUntil(start, true);
+
+  const proportional = (commission: number, paid: number, total: number) =>
+    total > 0 ? Math.round((commission * Math.min(Math.max(paid, 0), total)) / total) : 0;
+
+  const items: CommissionItem[] = sales
+    .filter((s) => !s.cancelled && hasCommission(s))
+    .map((sale) => {
+      const commission = commissionCentsOf(sale);
+      const paidCents = paidAll.get(sale.id) ?? 0;
+      const receivedCents = proportional(commission, paidCents, sale.totalCents);
+      const receivedInPeriodCents =
+        proportional(commission, paidUntilEnd.get(sale.id) ?? 0, sale.totalCents) -
+        proportional(commission, paidBeforeStart.get(sale.id) ?? 0, sale.totalCents);
+      return {
+        saleId: sale.id,
+        clientId: sale.clientId,
+        date: sale.date,
+        totalCents: sale.totalCents,
+        commissionCents: commission,
+        paidCents,
+        receivedCents,
+        receivedInPeriodCents,
+        openCents: commission - receivedCents,
+      };
+    });
+
+  // Comissão a receber das parcelas ABERTAS que vencem no período:
+  // proporcional ao saldo aberto dessas parcelas (se o cliente pagar
+  // no vencimento, é isso que entra de comissão até o fim do período).
+  const openDueBySale = new Map<string, number>();
+  for (const schedule of receivableSchedules) {
+    if (!inPeriod(schedule.dueDate, start, end)) continue;
+    const state = scheduleState(schedule, payments, end ?? schedule.dueDate);
+    if (state.openCents <= 0) continue;
+    openDueBySale.set(schedule.saleId, (openDueBySale.get(schedule.saleId) ?? 0) + state.openCents);
+  }
+  const dueInPeriodCents = items.reduce((sum, i) => {
+    const openDue = openDueBySale.get(i.saleId) ?? 0;
+    if (!openDue) return sum;
+    return sum
+      + proportional(i.commissionCents, i.paidCents + openDue, i.totalCents)
+      - proportional(i.commissionCents, i.paidCents, i.totalCents);
+  }, 0);
+
+  // Contas do período: já pagas no período + abertas que vencem nele.
+  const paidInPeriodCents = expensePayments
+    .filter((p) => inPeriod(p.date, start, end))
+    .reduce((sum, p) => sum + p.amountCents, 0);
+  const payableDueInPeriodCents = payableSchedules
+    .filter((sch) => inPeriod(sch.dueDate, start, end))
+    .reduce((sum, sch) => sum + scheduleState(sch, expensePayments, end ?? sch.dueDate).openCents, 0);
+  const billsInPeriodCents = paidInPeriodCents + payableDueInPeriodCents;
+
+  const salesInPeriod = items.filter((i) => inPeriod(i.date, start, end));
+  const receivedInPeriodCents = items.reduce((s, i) => s + i.receivedInPeriodCents, 0);
+  // Comissão total do período = já recebida nele + a receber das
+  // parcelas que vencem nele. Sobra prevista = isso − contas do
+  // período (pagas + a pagar que vencem nele): "quanto vai sobrar".
+  const totalInPeriodCents = receivedInPeriodCents + dueInPeriodCents;
+  return {
+    /** Comissão a receber das parcelas abertas que vencem no período. */
+    dueInPeriodCents,
+    /** Comissão total do período: recebida + a receber que vence nele. */
+    totalInPeriodCents,
+    /** Contas do período: pagas nele + a pagar abertas que vencem nele. */
+    billsInPeriodCents,
+    /** Sobra prevista do período: comissão total do período − contas. */
+    forecastLeftoverCents: totalInPeriodCents - billsInPeriodCents,
+    /** Comissão das vendas LANÇADAS no período (competência; ainda não é caixa). */
+    soldCommissionCents: salesInPeriod.reduce((s, i) => s + i.commissionCents, 0),
+    /** Comissão proporcional ao que foi RECEBIDO no período (caixa). */
+    receivedCents: receivedInPeriodCents,
+    /** Comissão ainda a receber, acumulado (todas as vendas com comissão). */
+    openCents: items.reduce((s, i) => s + i.openCents, 0),
+    /** Existe alguma venda com comissão informada? (liga o teto do pró-labore) */
+    hasCommission: items.length > 0,
+    items: items
+      .filter((i) => i.receivedInPeriodCents !== 0)
+      .sort((a, b) => b.receivedInPeriodCents - a.receivedInPeriodCents),
+    allItems: items,
+  };
+}
+
+export type CommissionReport = ReturnType<typeof commissionReport>;
