@@ -1,5 +1,10 @@
 import { useState } from 'react';
-import { useClients } from '@/hooks/useClients';
+// CaixaCertus reconstruído (24/12/2026): cliente inline gravando no
+// banco novo via mutações (clients.whatsapp + account_id), sem o hook
+// antigo useClients (user_id/phone/email). Layout/textos/props iguais.
+import { useQueryClient } from '@tanstack/react-query';
+import { useContaFinanceira, CONTA_FINANCEIRA_KEY } from '@/lib/financeiro/useContaFinanceira';
+import { criarCliente } from '@/lib/financeiro/mutacoes';
 import { capitalizeWords, formatPhone } from '@/lib/inputFormatters';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -24,8 +29,11 @@ export default function QuickClientDrawer({
   onOpenChange,
   onClientCreated,
 }: QuickClientDrawerProps) {
-  const { createClient, isCreating } = useClients();
-  
+  const { raw } = useContaFinanceira();
+  const queryClient = useQueryClient();
+  const accountId = raw.conta?.id ?? null;
+  const [isCreating, setIsCreating] = useState(false);
+
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
 
@@ -34,17 +42,25 @@ export default function QuickClientDrawer({
       toast.error('Informe o nome do cliente');
       return;
     }
+    if (!accountId) {
+      toast.error('Crie sua conta antes de cadastrar um cliente');
+      return;
+    }
 
+    setIsCreating(true);
     try {
-      const newClient = await createClient({
+      const newClient = await criarCliente(accountId, {
         name: name.trim(),
-        phone: phone.trim() || undefined,
+        whatsapp: phone.trim() || undefined,
       });
-      
+
+      // Cliente novo entra na camada única (seletor/listas) sem reload.
+      await queryClient.invalidateQueries({ queryKey: [CONTA_FINANCEIRA_KEY] });
+
       if (newClient) {
         onClientCreated(newClient.id);
       }
-      
+
       // Reset and close
       setName('');
       setPhone('');
@@ -52,6 +68,8 @@ export default function QuickClientDrawer({
     } catch (error: any) {
       console.error('Erro ao criar cliente:', error);
       toast.error(error.message || 'Erro ao criar cliente');
+    } finally {
+      setIsCreating(false);
     }
   };
 
