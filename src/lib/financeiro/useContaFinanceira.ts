@@ -82,8 +82,18 @@ export interface ProductRow {
   resale_percent: number | null; active: boolean; created_at: string;
 }
 
+export type MemberRole = 'dono' | 'admin' | 'operador' | 'visualizador';
+export interface ConvitePendente {
+  id: string; account_id: string; role: MemberRole;
+  invited_email: string; invited_at: string;
+}
+
 export interface ContaFinanceiraRaw {
   conta: AccountRow | null;
+  // Papel de quem está logado nesta conta + convites esperando aceite
+  // (convidado sem conta própria vai para /convite, não cria conta).
+  papel: MemberRole | null;
+  convitesPendentes: ConvitePendente[];
   clientes: ClientRow[];
   produtos: ProductRow[];
   lancamentos: EntryRow[];
@@ -126,14 +136,44 @@ async function withFetchTimeout<T>(promise: Promise<T>): Promise<T> {
   }
 }
 
-async function fetchContaInner(userId: string): Promise<ContaFinanceiraRaw> {
-  // Banco novo: a conta é resolvida por owner_id (não há profiles.account_id).
-  const { data: conta, error: contaError } = await db
-    .from('accounts').select('*').eq('owner_id', userId)
-    .order('created_at', { ascending: true }).limit(1).maybeSingle();
-  if (contaError) throw contaError;
+async function fetchContaInner(userId: string, email: string): Promise<ContaFinanceiraRaw> {
+  // Conta resolvida por account_members: dono e colaborador ATIVO
+  // trabalham na mesma conta (RLS can_read_account). Fallback
+  // owner_id para conta criada antes do trigger de membro.
+  const [membroRes, convitesRes] = await Promise.all([
+    db.from('account_members').select('account_id, role')
+      .eq('user_id', userId).eq('status', 'ativo')
+      .order('created_at', { ascending: true }).limit(1).maybeSingle(),
+    // RLS deixa o convidado ver o próprio convite pelo e-mail do login.
+    email
+      ? db.from('account_members')
+          .select('id, account_id, role, invited_email, invited_at')
+          .eq('status', 'convidado').ilike('invited_email', email)
+          .order('invited_at', { ascending: true })
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+  if (membroRes.error) throw membroRes.error;
+  const convitesPendentes: ConvitePendente[] = convitesRes.error ? [] : (convitesRes.data ?? []);
+
+  let conta: AccountRow | null = null;
+  let papel: MemberRole | null = null;
+  if (membroRes.data) {
+    papel = membroRes.data.role as MemberRole;
+    const { data, error } = await db
+      .from('accounts').select('*').eq('id', membroRes.data.account_id).maybeSingle();
+    if (error) throw error;
+    conta = data;
+  }
   if (!conta) {
-    return { conta: null, clientes: [], produtos: [], lancamentos: [], parcelas: [], pagamentos: [], alocacoes: [] };
+    const { data, error: contaError } = await db
+      .from('accounts').select('*').eq('owner_id', userId)
+      .order('created_at', { ascending: true }).limit(1).maybeSingle();
+    if (contaError) throw contaError;
+    conta = data;
+    if (conta) papel = 'dono';
+  }
+  if (!conta) {
+    return { conta: null, papel: null, convitesPendentes, clientes: [], produtos: [], lancamentos: [], parcelas: [], pagamentos: [], alocacoes: [] };
   }
   const accountId = conta.id as string;
   const [clientes, produtos, lancamentos, parcelas, pagamentos] = await Promise.all([
@@ -153,6 +193,8 @@ async function fetchContaInner(userId: string): Promise<ContaFinanceiraRaw> {
   if (alocacoes.error) throw alocacoes.error;
   return {
     conta,
+    papel,
+    convitesPendentes,
     clientes: clientes.data ?? [],
     produtos: produtos.data ?? [],
     lancamentos: lancamentos.data ?? [],
@@ -162,8 +204,8 @@ async function fetchContaInner(userId: string): Promise<ContaFinanceiraRaw> {
   };
 }
 
-function fetchConta(userId: string): Promise<ContaFinanceiraRaw> {
-  return withFetchTimeout(fetchContaInner(userId));
+function fetchConta(userId: string, email: string): Promise<ContaFinanceiraRaw> {
+  return withFetchTimeout(fetchContaInner(userId, email));
 }
 
 /**
@@ -174,7 +216,7 @@ export function useContaFinanceira(month?: string) {
   const { user } = useAuth();
   const query = useQuery({
     queryKey: [CONTA_FINANCEIRA_KEY, user?.id],
-    queryFn: () => fetchConta(user!.id),
+    queryFn: () => fetchConta(user!.id, user!.email ?? ''),
     enabled: !!user?.id,
     // Retry curto: padrão (3x com backoff) segurava o spinner por
     // muito tempo em erro de rede/RLS. 1 retry e erro visível.
@@ -184,7 +226,7 @@ export function useContaFinanceira(month?: string) {
 
   const derived = useMemo(() => {
     const raw: ContaFinanceiraRaw = query.data ?? {
-      conta: null, clientes: [], produtos: [], lancamentos: [],
+      conta: null, papel: null, convitesPendentes: [], clientes: [], produtos: [], lancamentos: [],
       parcelas: [], pagamentos: [], alocacoes: [],
     };
     const today = todayISO();
@@ -412,7 +454,13 @@ export function useContaFinanceira(month?: string) {
 
     return {
       raw, today, monthStart, monthEnd,
-      precisaCriarConta: !raw.conta,
+      // Convidado esperando aceite NÃO cria conta própria: o gate
+      // manda para /convite antes do primeiro acesso.
+      precisaCriarConta: !raw.conta && raw.convitesPendentes.length === 0,
+      temConvitePendente: !raw.conta && raw.convitesPendentes.length > 0,
+      papel: raw.papel,
+      canWrite: raw.papel !== 'visualizador',
+      canManageTeam: raw.papel === 'dono' || raw.papel === 'admin',
       relatorio, previsao, prolabore, conferencia, comissao,
       dashboardCents, lancamentosConsolidados, cobrancas,
       clientesComStats, parcelasReceber, parcelasPagar,
