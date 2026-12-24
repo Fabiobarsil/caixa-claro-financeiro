@@ -1,5 +1,18 @@
 import { useState, useEffect } from 'react';
-import { useServicesProducts, ServiceProduct, ItemType } from '@/hooks/useServicesProducts';
+// CaixaCertus reconstruído (24/12/2026): item inline do Novo Lançamento
+// gravando no banco novo via mutações (products_services), sem o hook
+// antigo useServicesProducts (tabela services_products, inexistente).
+// Layout e textos preservados do original.
+import { useQueryClient } from '@tanstack/react-query';
+import { toast } from 'sonner';
+import { useContaFinanceira, CONTA_FINANCEIRA_KEY } from '@/lib/financeiro/useContaFinanceira';
+import {
+  criarProdutoServico,
+  atualizarProdutoServico,
+  desativarProdutoServico,
+} from '@/lib/financeiro/mutacoes';
+import { toCents } from '@/lib/financeiro/financeiro';
+
 import { capitalizeWords } from '@/lib/inputFormatters';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -26,6 +39,17 @@ import {
 import { Loader2, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
+type ItemType = 'servico' | 'produto';
+
+// Formato que as telas atuais passam (base_price/cost em reais).
+interface ServiceProduct {
+  id: string;
+  type: ItemType;
+  name: string;
+  base_price: number;
+  cost?: number | null;
+  notes?: string | null;
+}
 interface ServiceProductDrawerProps {
   open: boolean;
   onClose: () => void;
@@ -39,7 +63,13 @@ export default function ServiceProductDrawer({
   editingItem,
   onItemCreated,
 }: ServiceProductDrawerProps) {
-  const { createItem, updateItem, deleteItem, isAdmin } = useServicesProducts();
+  const { raw } = useContaFinanceira();
+  const queryClient = useQueryClient();
+  const accountId = raw.conta?.id ?? null;
+  // Dono da conta é admin do próprio negócio (sem profiles/user_roles).
+  const isAdmin = true;
+  const invalidar = () =>
+    queryClient.invalidateQueries({ queryKey: [CONTA_FINANCEIRA_KEY] });
   
   const [type, setType] = useState<ItemType>('servico');
   const [name, setName] = useState('');
@@ -67,25 +97,42 @@ export default function ServiceProductDrawer({
 
   const handleSubmit = async () => {
     if (!name.trim() || !basePrice) return;
+    if (!accountId) {
+      toast.error('Crie sua conta antes de cadastrar um item');
+      return;
+    }
 
     setIsSubmitting(true);
     try {
-      const data = {
-        type,
-        name: name.trim(),
-        base_price: parseFloat(basePrice) || 0,
-        cost: parseFloat(cost) || 0,
-        notes: notes.trim() || undefined,
-      };
+      // Banco novo: centavos inteiros via motor; sem coluna notes em
+      // products_services (campo mantido na tela, não persistido).
+      const priceCents = toCents(basePrice);
+      const costCents = type === 'produto' ? toCents(cost || '0') : 0;
 
       if (editingItem) {
-        await updateItem.mutateAsync({ id: editingItem.id, ...data });
+        await atualizarProdutoServico(editingItem.id, {
+          name: name.trim(),
+          kind: type,
+          price_cents: priceCents,
+          cost_cents: costCents,
+        });
+        toast.success('Item atualizado com sucesso!');
       } else {
-        await createItem.mutateAsync(data);
+        await criarProdutoServico(accountId, {
+          name: name.trim(),
+          kind: type,
+          priceCents,
+          costCents,
+        });
+        toast.success('Item criado com sucesso!');
         // Notify parent about the new item so it can be auto-selected
-        onItemCreated?.(data.name);
+        onItemCreated?.(name.trim());
       }
+      await invalidar();
       onClose();
+    } catch (error) {
+      console.error('Erro ao salvar item:', error);
+      toast.error('Erro ao salvar item: ' + (error as Error).message);
     } finally {
       setIsSubmitting(false);
     }
@@ -96,8 +143,14 @@ export default function ServiceProductDrawer({
     
     setIsSubmitting(true);
     try {
-      await deleteItem.mutateAsync(editingItem.id);
+      // Excluir = desativar (histórico financeiro não some).
+      await desativarProdutoServico(editingItem.id);
+      toast.success('Item excluído com sucesso!');
+      await invalidar();
       onClose();
+    } catch (error) {
+      console.error('Erro ao excluir item:', error);
+      toast.error('Erro ao excluir item: ' + (error as Error).message);
     } finally {
       setIsSubmitting(false);
     }
