@@ -4,7 +4,7 @@ import {
   toCents, formatBRL, splitInstallments, createSchedules, applyPayment,
   reversePayment, scheduleState, periodReport, reconcile, clientTotals,
   safeProlabore, closingForecast,
-} from './financeiro.mjs';
+} from './financeiro.motor.mjs';
 
 test('dinheiro em centavos, sem decimal solto', () => {
   assert.equal(toCents('R$ 1.234,56'), 123456);
