@@ -86,6 +86,7 @@ export default function Dashboard() {
     monthEnd,
     precisaCriarConta,
     relatorio,
+    comissao,
     previsao,
     dashboardCents,
     compatSnapshot: snapshot,
@@ -495,6 +496,24 @@ export default function Dashboard() {
                     <div className="flex items-center justify-between py-2 border-b border-border/50">
                       <span className="text-sm text-muted-foreground">Ticket médio</span>
                       <span className="text-base font-semibold text-foreground">{formatBRL(dashboardCents.averageTicketCents)}</span>
+                    </div>
+                    <div className="flex items-center justify-between py-2 border-b border-border/50">
+                      <span className="text-sm text-muted-foreground">Comissão recebida no mês</span>
+                      <span className="text-base font-semibold text-foreground">
+                        {formatBRL(comissao.receivedCents)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between py-2 border-b border-border/50">
+                      <span className="text-sm text-muted-foreground">Comissão a receber</span>
+                      <span className="text-base font-semibold text-foreground">
+                        {formatBRL(comissao.openCents)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between py-2 border-b border-border/50">
+                      <span className="text-sm text-muted-foreground">Sobra prevista do mês</span>
+                      <span className="text-base font-semibold text-foreground">
+                        {formatBRL(comissao.forecastLeftoverCents)}
+                      </span>
                     </div>
                     <div className="flex items-center justify-between py-2">
                       <span className="text-sm text-muted-foreground">Previsão de Saldo</span>

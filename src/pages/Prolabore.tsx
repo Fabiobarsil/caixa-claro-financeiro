@@ -63,7 +63,7 @@ function formatDateBR(iso: string): string {
 export default function Prolabore() {
   const queryClient = useQueryClient();
   const {
-    raw, relatorio, prolabore, precisaCriarConta, today,
+    raw, relatorio, prolabore, comissao, precisaCriarConta, today,
     isLoading, error, refetch,
   } = useContaFinanceira();
   const [desired, setDesired] = useState('');
@@ -208,7 +208,9 @@ export default function Prolabore() {
                 {formatBRL(suggestedCents)}
               </p>
               <p className="text-xs text-muted-foreground mt-1">
-                Percentual configurado na sua conta; o restante fica no caixa do negócio
+                {comissao.hasCommission
+                  ? 'Limitado à comissão já recebida no mês, para não tirar do dinheiro das contas'
+                  : 'Percentual configurado na sua conta; o restante fica no caixa do negócio'}
               </p>
             </div>
           </div>
@@ -243,6 +245,24 @@ export default function Prolabore() {
                 ({formatBRL(reserveNext7DaysCents)}), para a retirada não deixar o negócio sem caixa.
                 Venda ainda não recebida não entra na conta.
               </p>
+              {comissao.hasCommission && (
+                <>
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">Comissão recebida no mês (proporcional ao pago)</span>
+                    <span className="font-semibold text-success">{formatBRL(comissao.receivedCents)}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">Comissão a receber (parcelas abertas)</span>
+                    <span className="font-semibold">{formatBRL(comissao.openCents)}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">Sobra prevista do mês (comissão do período − contas)</span>
+                    <span className={cn('font-semibold', comissao.forecastLeftoverCents >= 0 ? 'text-success' : 'text-destructive')}>
+                      {formatBRL(comissao.forecastLeftoverCents)}
+                    </span>
+                  </div>
+                </>
+              )}
               <div className="flex items-center justify-between border-t border-border pt-2">
                 <span className="font-medium">Disponível seguro</span>
                 <span className={cn('font-bold', hasAvailable ? 'text-emerald-600' : 'text-destructive')}>

@@ -119,6 +119,13 @@ export default function NewEntry() {
   const [clientId, setClientId] = useState(urlClientId || '');
   const [entryItems, setEntryItems] = useState<EntryItem[]>([]);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
+  // Comissão manual da venda (Fabio, 24/12/2026): varia por empresa/
+  // venda, preenchida à mão em % OU em R$, sincronizados. Quem manda é
+  // o último campo editado: editou R$ -> valor manual vence o %;
+  // editou % -> app calcula o R$ (commissionCents vai null).
+  const [commissionPercent, setCommissionPercent] = useState('');
+  const [commissionValue, setCommissionValue] = useState('');
+  const [commissionManualCents, setCommissionManualCents] = useState<number | null>(null);
   const [status, setStatus] = useState<PaymentStatus>('pendente');
   const [date, setDate] = useState(todayLocalISO);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -170,6 +177,51 @@ export default function NewEntry() {
   }, [entryItems]);
   // Reais só para os componentes ainda não migrados (resumo/lista).
   const totalValue = centsToReais(totalCents);
+
+  const parsePercent = (v: string): number | null => {
+    if (!v.trim()) return null;
+    const n = Number(v.replace(',', '.'));
+    return Number.isFinite(n) ? n : null;
+  };
+  const commissionPercentNumber = parsePercent(commissionPercent);
+  // Comissão efetiva da prévia: R$ manual vence; senão % sobre o total.
+  const commissionPreviewCents =
+    commissionManualCents ??
+    (commissionPercentNumber != null
+      ? Math.round((totalCents * commissionPercentNumber) / 100)
+      : null);
+
+  const handleCommissionPercent = (v: string) => {
+    setCommissionPercent(v);
+    setCommissionManualCents(null); // % manda: app calcula o R$
+    const pct = parsePercent(v);
+    setCommissionValue(
+      pct != null && totalCents > 0
+        ? (Math.round((totalCents * pct) / 100) / 100).toLocaleString('pt-BR', {
+            minimumFractionDigits: 2, maximumFractionDigits: 2,
+          })
+        : '',
+    );
+  };
+  const handleCommissionValue = (v: string) => {
+    const digits = v.replace(/\D/g, '');
+    if (!digits) {
+      setCommissionValue('');
+      setCommissionManualCents(null);
+      setCommissionPercent('');
+      return;
+    }
+    const cents = parseInt(digits, 10);
+    setCommissionManualCents(cents); // R$ manual vence o %
+    setCommissionValue(
+      (cents / 100).toLocaleString('pt-BR', {
+        minimumFractionDigits: 2, maximumFractionDigits: 2,
+      }),
+    );
+    setCommissionPercent(
+      totalCents > 0 ? String(Math.round((cents / totalCents) * 10000) / 100).replace('.', ',') : '',
+    );
+  };
 
   // Prévia de parcelas do motor: soma exata, resto de centavos nas
   // primeiras (ex.: R$ 189,90/4 = 47,48 + 47,48 + 47,47 + 47,47).
@@ -245,8 +297,11 @@ export default function NewEntry() {
     if (status === 'pendente' && billingType !== 'single' && !firstDueDate) {
       errors.push('Informe o vencimento da primeira parcela');
     }
+    if (commissionPercentNumber != null && (commissionPercentNumber < 0 || commissionPercentNumber > 100)) {
+      errors.push('Comissão precisa estar entre 0% e 100%');
+    }
     return errors;
-  }, [clientId, entryItems.length, totalValue, status, billingType, dueDate, firstDueDate]);
+  }, [clientId, entryItems.length, totalValue, status, billingType, dueDate, firstDueDate, commissionPercentNumber]);
 
   const isFormValid = validationErrors.length === 0;
 
@@ -350,6 +405,8 @@ export default function NewEntry() {
         description,
         totalCents,
         costCents,
+        commissionPercent: commissionPercentNumber,
+        commissionCents: commissionManualCents,
         date,
         installments,
         firstDueDate: firstDue,
@@ -463,6 +520,49 @@ export default function NewEntry() {
               onCreateNew={() => setIsServiceProductDrawerOpen(true)}
               showValidation={showValidation}
             />
+
+            {/* Comissão manual (varia por empresa/venda) */}
+            <div className="space-y-1.5">
+              <Label className="text-sm">Comissão (opcional)</Label>
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="space-y-1">
+                  <Label className="text-xs text-muted-foreground">Percentual</Label>
+                  <div className="relative">
+                    <Input
+                      value={commissionPercent}
+                      onChange={(e) => handleCommissionPercent(e.target.value)}
+                      placeholder="Ex.: 30"
+                      inputMode="decimal"
+                      className="h-11 bg-background w-[120px] pr-7"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground text-sm">%</span>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs text-muted-foreground">Valor</Label>
+                  <div className="relative">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-sm">R$</span>
+                    <Input
+                      value={commissionValue}
+                      onChange={(e) => handleCommissionValue(e.target.value)}
+                      placeholder="0,00"
+                      inputMode="numeric"
+                      className="h-11 bg-background w-[160px] pl-9"
+                    />
+                  </div>
+                </div>
+                {commissionPreviewCents != null && totalCents > 0 && (
+                  <p className="text-xs text-muted-foreground pb-3">
+                    Comissão desta venda: {formatBRL(commissionPreviewCents)}
+                    {commissionManualCents != null ? ' (valor manual)' : ''}
+                  </p>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Preencha em % ou em R$ — o outro campo acompanha. Nos relatórios a
+                comissão conta proporcional ao que o cliente já pagou.
+              </p>
+            </div>
 
             {/* Forma de pagamento */}
             <div className="space-y-1.5">

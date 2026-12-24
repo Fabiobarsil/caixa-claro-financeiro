@@ -88,7 +88,7 @@ export default function Reports() {
   const [saldoReal, setSaldoReal] = useState('');
 
   const {
-    raw, relatorio, conferencia, precisaCriarConta,
+    raw, relatorio, conferencia, comissao, precisaCriarConta,
     isLoading, error, refetch,
   } = useContaFinanceira(periodFilter);
 
@@ -616,7 +616,7 @@ export default function Reports() {
                 `2 · Caixa — ${formatMonth(periodFilter)}`,
                 'Dinheiro que entrou e saiu de verdade no mês. Toque num total para ver os itens até a origem.',
               )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                 {totalCard({
                   key: 'recebido',
                   label: 'Recebido',
@@ -649,6 +649,44 @@ export default function Reports() {
                   border: 'border-primary/20',
                   hint: `${caixa.withdrawals.length} retirada${caixa.withdrawals.length !== 1 ? 's' : ''} no mês`,
                   children: paymentList(caixa.withdrawals, 'Nenhuma retirada neste mês.'),
+                })}
+                {totalCard({
+                  key: 'comissao-recebida',
+                  label: 'Comissão recebida',
+                  cents: comissao.receivedCents,
+                  icon: Wallet,
+                  color: 'text-success',
+                  bg: 'bg-success/10',
+                  border: 'border-success/20',
+                  hint: comissao.hasCommission
+                    ? `Proporcional ao pago · a receber ${formatBRL(comissao.openCents)} · sobra prevista do mês ${formatBRL(comissao.forecastLeftoverCents)}`
+                    : 'Informe a comissão na venda para acompanhar',
+                  children: comissao.items.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">
+                      Nenhuma comissão recebida neste mês. A comissão conta proporcional
+                      ao que o cliente já pagou, não sobre o vendido.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {comissao.items.map((item) => {
+                        const entry = entryById.get(item.saleId);
+                        return (
+                          <li key={item.saleId} className="flex items-start justify-between gap-3 text-sm">
+                            <div className="min-w-0">
+                              <p className="font-medium truncate">{clientName(item.clientId)}</p>
+                              <p className="text-xs text-muted-foreground truncate">
+                                {entry?.description || 'Venda sem descrição'} · comissão total{' '}
+                                {formatBRL(item.commissionCents)} · a receber {formatBRL(item.openCents)}
+                              </p>
+                            </div>
+                            <span className="font-semibold whitespace-nowrap">
+                              {formatBRL(item.receivedInPeriodCents)}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ),
                 })}
                 {totalCard({
                   key: 'saldo-caixa',
