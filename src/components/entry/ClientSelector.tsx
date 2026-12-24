@@ -1,5 +1,9 @@
 import { useState, useMemo } from 'react';
-import { useClients } from '@/hooks/useClients';
+// CaixaCertus reconstruído (24/12/2026): clientes da camada única
+// (clientesComStats, com whatsapp exposto como phone compat), sem o
+// hook antigo useClients (colunas phone/email/user_id e cruzamento com
+// transactions, inexistentes no banco novo). Layout/textos/props iguais.
+import { useContaFinanceira } from '@/lib/financeiro/useContaFinanceira';
 import { Check, ChevronsUpDown, Plus, User } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -38,7 +42,7 @@ export default function ClientSelector({
   className,
 }: ClientSelectorProps) {
   const [open, setOpen] = useState(false);
-  const { clients, isLoading } = useClients();
+  const { clientesComStats: clients, isLoading } = useContaFinanceira();
 
   const selectedClient = useMemo(() => {
     return clients.find(c => c.id === value);
