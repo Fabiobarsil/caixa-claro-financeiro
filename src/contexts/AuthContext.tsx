@@ -30,12 +30,18 @@ const db = supabase as any;
 
 type AppRole = 'admin' | 'operador';
 
+// Papel na equipe da conta (account_members, SCHEMA-EQUIPE.sql):
+// dono = tudo; admin = tudo + gerencia equipe; operador = insere e
+// edita, sem excluir; visualizador = só lê. null = ainda sem conta.
+export type MemberRole = 'dono' | 'admin' | 'operador' | 'visualizador';
+
 interface User {
   id: string;
   email: string;
   name: string;
   role: AppRole;
   accountId: string | null;
+  memberRole: MemberRole | null;
   isSystemAdmin: boolean;
   avatarUrl: string | null;
   phone: string | null;
@@ -45,6 +51,9 @@ interface AuthContextType {
   user: User | null;
   isAuthenticated: boolean;
   isAdmin: boolean;
+  memberRole: MemberRole | null;
+  canWrite: boolean;
+  canManageTeam: boolean;
   isSystemAdmin: boolean;
   isLoading: boolean;
   isAuthReady: boolean;
@@ -74,13 +83,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // para o primeiro acesso (useContaFinanceira confirma de verdade).
     let accountId: string | null = null;
     let businessName: string | null = null;
+    let memberRole: MemberRole | null = null;
     let isSystemAdmin = false;
     try {
-      const [contaRes, adminRes] = await Promise.all([
+      const [contaRes, membroRes, adminRes] = await Promise.all([
         db
           .from('accounts')
           .select('id, business_name')
           .eq('owner_id', supabaseUser.id)
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle(),
+        // Vínculo de equipe ativo: colaborador trabalha na conta do
+        // dono, não cria conta própria. Dono também tem linha aqui
+        // (trigger), então este é o caminho principal de resolução.
+        db
+          .from('account_members')
+          .select('account_id, role')
+          .eq('user_id', supabaseUser.id)
+          .eq('status', 'ativo')
           .order('created_at', { ascending: true })
           .limit(1)
           .maybeSingle(),
@@ -93,8 +114,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           .eq('user_id', supabaseUser.id)
           .maybeSingle(),
       ]);
-      accountId = contaRes.data?.id ?? null;
+      accountId = membroRes.data?.account_id ?? contaRes.data?.id ?? null;
       businessName = contaRes.data?.business_name ?? null;
+      memberRole = (membroRes.data?.role as MemberRole | undefined)
+        ?? (contaRes.data ? 'dono' : null);
       isSystemAdmin = !adminRes.error && !!adminRes.data;
     } catch (error) {
       console.error('Error fetching account:', error);
@@ -108,9 +131,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       id: supabaseUser.id,
       email: supabaseUser.email || '',
       name: metadataName || businessName || 'Usuário',
-      // MVP: dono da própria conta. Equipe/papéis = desenho futuro.
-      role: 'admin',
+      // Compat: telas antigas leem role/isAdmin. Dono e admin são
+      // 'admin'; operador/visualizador não (sem excluir/configurar).
+      role: memberRole === 'operador' || memberRole === 'visualizador' ? 'operador' : 'admin',
       accountId,
+      memberRole,
       isSystemAdmin,
       avatarUrl: (supabaseUser.user_metadata?.avatar_url as string | undefined) || null,
       phone: supabaseUser.phone || null,
@@ -167,6 +192,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           name: 'Usuário',
           role: 'admin',
           accountId: null,
+          memberRole: null,
           isSystemAdmin: false,
           avatarUrl: null,
           phone: null,
@@ -341,7 +367,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value: AuthContextType = {
     user,
     isAuthenticated: !!user,
-    isAdmin: user?.role === 'admin',
+    isAdmin: user?.memberRole === 'dono' || user?.memberRole === 'admin' || (!user?.memberRole && user?.role === 'admin'),
+    memberRole: user?.memberRole ?? null,
+    canWrite: user?.memberRole !== 'visualizador',
+    canManageTeam: user?.memberRole === 'dono' || user?.memberRole === 'admin',
     isSystemAdmin: user?.isSystemAdmin || false,
     isLoading,
     isAuthReady,
