@@ -11,7 +11,7 @@
 // passa — /assinaturas (Admin) e equipe ficam fora do caminho, sem
 // apagar as telas. TODO: papel de sistema/equipe com desenho próprio.
 
-import { ReactNode } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useContaFinanceira } from '@/lib/financeiro/useContaFinanceira';
@@ -34,11 +34,39 @@ export default function ProtectedRoute({
   // do negócio já existe antes de liberar qualquer tela interna.
   const { precisaCriarConta, isLoading: isLoadingConta, error, refetch } = useContaFinanceira();
 
+  // Spinner eterno, nunca: auth/conta travados >12s viram erro
+  // visível com tentar de novo, mesmo se a query nunca responder.
+  const gateLoading = !isAuthReady || isLoading || isLoadingConta;
+  const [gateTimedOut, setGateTimedOut] = useState(false);
+  useEffect(() => {
+    if (!gateLoading) { setGateTimedOut(false); return; }
+    const id = window.setTimeout(() => setGateTimedOut(true), 12000);
+    return () => window.clearTimeout(id);
+  }, [gateLoading]);
+  if (gateLoading && gateTimedOut && isAuthenticated) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-background px-4 text-center">
+        <ShieldAlert className="h-16 w-16 text-warning mb-4" />
+        <h1 className="text-xl font-bold text-foreground mb-2">Não consegui carregar sua conta</h1>
+        <p className="text-muted-foreground max-w-md mb-4">
+          Demorou mais que o normal. Pode ser a conexão. Tente de novo;
+          se continuar, fale com o suporte.
+        </p>
+        <Button onClick={() => { setGateTimedOut(false); refetch(); }}>
+          Tentar de novo
+        </Button>
+      </div>
+    );
+  }
+
   // Wait for auth to be fully ready before making any decisions
   if (!isAuthReady || isLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
-        <Loader2 className="h-8 w-8 animate-spin text-primary" />
+        <div className="flex flex-col items-center gap-2">
+          <Loader2 className="h-8 w-8 animate-spin text-primary" />
+          <span className="text-sm text-muted-foreground">Carregando...</span>
+        </div>
       </div>
     );
   }
@@ -68,7 +96,10 @@ export default function ProtectedRoute({
   if (isLoadingConta) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
-        <Loader2 className="h-8 w-8 animate-spin text-primary" />
+        <div className="flex flex-col items-center gap-2">
+          <Loader2 className="h-8 w-8 animate-spin text-primary" />
+          <span className="text-sm text-muted-foreground">Carregando...</span>
+        </div>
       </div>
     );
   }
