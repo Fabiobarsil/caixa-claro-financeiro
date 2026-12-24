@@ -2,7 +2,8 @@ import { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { Home, LogOut, ChevronDown } from 'lucide-react';
+import { Home, LogOut, ChevronDown, Settings, Users } from 'lucide-react';
+import { iniciaisDoNome } from '@/lib/perfil/avatar';
 import { useAuth } from '@/contexts/AuthContext';
 import { cn } from '@/lib/utils';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
@@ -123,13 +124,27 @@ export default function GlobalHeader({ className }: GlobalHeaderProps) {
               <Avatar className="w-9 h-9">
                 {avatarUrl ? <AvatarImage src={avatarUrl} alt={user?.name} /> : null}
                 <AvatarFallback className="bg-primary/20 text-primary font-medium text-sm">
-                  {user?.name?.charAt(0).toUpperCase() || 'G'}
+                  {iniciaisDoNome(user?.name, user?.email)}
                 </AvatarFallback>
               </Avatar>
               <ChevronDown size={16} className="text-muted-foreground hidden sm:block" />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-48">
+            <DropdownMenuItem
+              onClick={() => navigate('/configuracoes')}
+              className="cursor-pointer"
+            >
+              <Settings size={16} className="mr-2" />
+              Meu perfil
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={() => navigate('/configuracoes/equipe')}
+              className="cursor-pointer"
+            >
+              <Users size={16} className="mr-2" />
+              Equipe
+            </DropdownMenuItem>
             <DropdownMenuItem 
               onClick={handleLogout}
               className="text-destructive focus:text-destructive cursor-pointer"

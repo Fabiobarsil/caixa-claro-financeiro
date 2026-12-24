@@ -21,7 +21,7 @@ const navItems: NavItem[] = [
   { to: '/despesas', icon: TrendingDown, label: 'Despesas' },
   { to: '/relatorios', icon: BarChart3, label: 'Relatórios' },
   { to: '/assinaturas', icon: CreditCard, label: 'Assinaturas', systemAdminOnly: true },
-  { to: '/configuracoes', icon: Settings, label: 'Config', adminOnly: true },
+  { to: '/configuracoes', icon: Settings, label: 'Config' },
 ];
 
 export default function BottomNav() {

@@ -12,7 +12,7 @@
 // apagar as telas. TODO: papel de sistema/equipe com desenho próprio.
 
 import { ReactNode, useEffect, useState } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useContaFinanceira } from '@/lib/financeiro/useContaFinanceira';
 import { Loader2, ShieldAlert } from 'lucide-react';
@@ -32,7 +32,8 @@ export default function ProtectedRoute({
   const { isAuthenticated, isAdmin, isSystemAdmin, isLoading, isAuthReady } = useAuth();
   // Mesma query das telas (cache compartilhado): confirma se a conta
   // do negócio já existe antes de liberar qualquer tela interna.
-  const { precisaCriarConta, isLoading: isLoadingConta, error, refetch } = useContaFinanceira();
+  const location = useLocation();
+  const { precisaCriarConta, temConvitePendente, isLoading: isLoadingConta, error, refetch } = useContaFinanceira();
 
   // Spinner eterno, nunca: auth/conta travados >12s viram erro
   // visível com tentar de novo, mesmo se a query nunca responder.
@@ -121,6 +122,11 @@ export default function ProtectedRoute({
 
   // Logado sem conta do negócio: primeiro acesso cria a conta
   // (nome, nicho e saldo inicial conferido) antes de qualquer tela.
+  // Convidado sem conta própria: aceita o convite antes de tudo
+  // (não cria conta duplicada).
+  if (temConvitePendente && location.pathname !== '/convite') {
+    return <Navigate to="/convite" replace />;
+  }
   if (precisaCriarConta) {
     return <Navigate to="/primeiro-acesso" replace />;
   }
