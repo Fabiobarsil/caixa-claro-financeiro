@@ -5,8 +5,11 @@
 // negócio é resolvida por `accounts.owner_id` (useContaFinanceira).
 // No MVP cada usuário é dono da própria conta: role 'admin' e
 // isAdmin=true para quem está logado (libera excluir/cancelar nas
-// telas adaptadas e a rota de Configurações). Papéis de equipe e
-// admin do sistema voltam com desenho próprio — ver README-ENTRADA.md.
+// telas adaptadas e a rota de Configurações). O super admin do
+// sistema (Owner) é quem tem linha em public.system_admins
+// (user_id = usuário logado) — é isso que libera o menu
+// "Assinaturas" e as rotas requireSystemAdmin. Papéis de equipe
+// seguem com desenho próprio.
 //
 // Interface preservada (user/isAuthenticated/isAdmin/isSystemAdmin/
 // isLoading/isAuthReady/accountId/login/logout/resetPassword/
@@ -70,16 +73,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // para o primeiro acesso (useContaFinanceira confirma de verdade).
     let accountId: string | null = null;
     let businessName: string | null = null;
+    let isSystemAdmin = false;
     try {
-      const { data: conta } = await db
-        .from('accounts')
-        .select('id, business_name')
-        .eq('owner_id', supabaseUser.id)
-        .order('created_at', { ascending: true })
-        .limit(1)
-        .maybeSingle();
-      accountId = conta?.id ?? null;
-      businessName = conta?.business_name ?? null;
+      const [contaRes, adminRes] = await Promise.all([
+        db
+          .from('accounts')
+          .select('id, business_name')
+          .eq('owner_id', supabaseUser.id)
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle(),
+        // Super admin: linha em public.system_admins para este
+        // usuário (RLS deixa o próprio usuário ler a sua linha).
+        // Erro/tabela ausente = sem papel, nunca fingir acesso.
+        db
+          .from('system_admins')
+          .select('user_id')
+          .eq('user_id', supabaseUser.id)
+          .maybeSingle(),
+      ]);
+      accountId = contaRes.data?.id ?? null;
+      businessName = contaRes.data?.business_name ?? null;
+      isSystemAdmin = !adminRes.error && !!adminRes.data;
     } catch (error) {
       console.error('Error fetching account:', error);
     }
@@ -95,9 +110,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // MVP: dono da própria conta. Equipe/papéis = desenho futuro.
       role: 'admin',
       accountId,
-      // TODO(admin-sistema): sem profiles.is_system_admin no banco novo;
-      // /assinaturas fica fora do caminho até existir papel de sistema.
-      isSystemAdmin: false,
+      isSystemAdmin,
       avatarUrl: (supabaseUser.user_metadata?.avatar_url as string | undefined) || null,
       phone: supabaseUser.phone || null,
     };
