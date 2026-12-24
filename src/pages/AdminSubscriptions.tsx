@@ -392,7 +392,8 @@ export default function AdminSubscriptions() {
                     {subscribers.error && (
                       <p className="text-sm text-destructive mb-4">{subscribers.error}</p>
                     )}
-                    <Table>
+                    <div className="overflow-x-auto">
+                    <Table className="min-w-[1100px]">
                       <TableHeader>
                         <TableRow>
                           <TableHead>Email</TableHead>
@@ -458,6 +459,7 @@ export default function AdminSubscriptions() {
                         )}
                       </TableBody>
                     </Table>
+                    </div>
                   </>
                 )}
               </CardContent>
@@ -477,7 +479,7 @@ export default function AdminSubscriptions() {
                 {webhookRequests.error ? (
                   blockedNotice(webhookRequests.error)
                 ) : (
-                  <Table>
+                  <div className="overflow-x-auto"><Table className="min-w-[640px]">
                     <TableHeader>
                       <TableRow>
                         <TableHead>Data</TableHead>
@@ -507,7 +509,7 @@ export default function AdminSubscriptions() {
                         </TableRow>
                       )}
                     </TableBody>
-                  </Table>
+                  </Table></div>
                 )}
               </CardContent>
             </Card>
@@ -526,7 +528,7 @@ export default function AdminSubscriptions() {
                 {webhookEvents.error ? (
                   blockedNotice(webhookEvents.error)
                 ) : (
-                  <Table>
+                  <div className="overflow-x-auto"><Table className="min-w-[820px]">
                     <TableHeader>
                       <TableRow>
                         <TableHead>Data</TableHead>
@@ -568,7 +570,7 @@ export default function AdminSubscriptions() {
                         </TableRow>
                       )}
                     </TableBody>
-                  </Table>
+                  </Table></div>
                 )}
               </CardContent>
             </Card>
