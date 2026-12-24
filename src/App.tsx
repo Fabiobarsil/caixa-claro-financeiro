@@ -41,6 +41,7 @@ import LGPD from "./pages/LGPD";
 // redireciona para o dashboard até a tela ser refeita no banco novo.
 // import Welcome from "./pages/Welcome";
 import Cobrancas from "./pages/Cobrancas";
+import AceitarConvite from "./pages/AceitarConvite";
 import Reports from "./pages/Reports";
 
 // Component to show configuration error
@@ -90,7 +91,7 @@ function AppRoutes() {
   const { isAuthenticated, isAuthReady, isLoading } = useAuth();
   // Banco novo: sem useAdminExists/profiles. O destino de quem está
   // logado depende de já ter conta do negócio (accounts.owner_id).
-  const { precisaCriarConta, isLoading: isLoadingConta, error: contaError } = useContaFinanceira();
+  const { precisaCriarConta, temConvitePendente, isLoading: isLoadingConta, error: contaError } = useContaFinanceira();
 
   // Spinner eterno, nunca: gate travado >12s vira erro visível com
   // tentar de novo (recarregar), em vez de "Carregando..." para sempre.
@@ -168,6 +169,9 @@ function AppRoutes() {
     if (!isAuthenticated) {
       return <Login />;
     }
+    if (temConvitePendente && !contaError) {
+      return <Navigate to="/convite" replace />;
+    }
     if (precisaCriarConta && !contaError) {
       return <Navigate to="/primeiro-acesso" replace />;
     }
@@ -189,6 +193,10 @@ function AppRoutes() {
     <Routes>
       <Route path="/" element={getRootElement()} />
       <Route path="/primeiro-acesso" element={getFirstAccessElement()} />
+      <Route
+        path="/convite"
+        element={isAuthenticated ? <AceitarConvite /> : <Navigate to="/" replace />}
+      />
       <Route path="/reset-password" element={<ResetPassword />} />
       <Route path="/privacidade" element={<PrivacyPolicy />} />
       <Route path="/termos" element={<TermsOfUse />} />
@@ -258,18 +266,17 @@ function AppRoutes() {
       <Route
         path="/configuracoes"
         element={
-          <ProtectedRoute requireAdmin>
+          <ProtectedRoute>
             <Settings />
           </ProtectedRoute>
         }
       />
-        {/* TODO(equipe): Team lê profiles/user_roles do banco antigo;
-            requireAdmin passa para o dono no MVP, mas a tela precisa
-            ser refeita antes de liberar no menu. */}
+        {/* Equipe: dono/admin gerenciam; operador/visualizador veem
+            o próprio acesso (RLS + tela). */}
         <Route
           path="/configuracoes/equipe"
           element={
-            <ProtectedRoute requireAdmin>
+            <ProtectedRoute>
               <Team />
             </ProtectedRoute>
           }
